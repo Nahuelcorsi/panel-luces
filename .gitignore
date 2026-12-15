@@ -16,3 +16,8 @@ calificaciones*.json
 entrenamiento*.jsonl
 pc/.venv-voz/
 pc/voces/
+vault-indice*.json
+pc/vault-indice*.json
+pc/capsulito.exe
+pc/capsulito.txt
+botonera/botonera/build/

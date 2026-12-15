@@ -1,0 +1,39 @@
+/* Capsulito en el proyector, más vivo (lo suma amigo_pc.py solo con ?proyector). Ver vivo.js. */
+#cara { transform-origin: 50% 80%; }
+/* Signos que flotan: ? cuando piensa, ! cuando se sorprende, notas cuando baila */
+.simbolo {
+  fill: var(--ojo); font: 800 46px system-ui, sans-serif; opacity: 0;
+  filter: drop-shadow(0 0 6px var(--ojo));
+  transform-box: fill-box; transform-origin: center;
+  animation: flotar-simbolo 2.2s ease-out forwards;
+}
+.simbolo.chico { font-size: 30px; }
+.simbolo.rosa { fill: #ff6fae; filter: drop-shadow(0 0 6px #ff6fae); }
+@keyframes flotar-simbolo {
+  0% { opacity: 0; transform: translateY(14px) scale(.5) rotate(0); }
+  18% { opacity: 1; transform: translateY(0) scale(1.1) rotate(calc(var(--giro) * .3)); }
+  30% { transform: translateY(-6px) scale(1) rotate(calc(var(--giro) * .5)); }
+  100% { opacity: 0; transform: translateY(-70px) scale(.9) rotate(var(--giro)); }
+}
+/* Movimientos de todo el cuerpo (uno a la vez, los pone vivo.js en el <body>) */
+body.bailando #cara { animation: bailar .52s ease-in-out infinite alternate; }
+@keyframes bailar {
+  0% { transform: translate(-14px, 0) rotate(-6deg); }
+  50% { transform: translate(0, -16px) rotate(0); }
+  100% { transform: translate(14px, 0) rotate(6deg); }
+}
+body.tecleando #cara { animation: teclear .16s ease-in-out infinite alternate; }
+@keyframes teclear { to { transform: translateY(4px); } }
+body.saltito #cara { animation: saltito .6s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes saltito { 0%, 100% { transform: none; } 35% { transform: translateY(-34px) scale(.97, 1.04); } 70% { transform: translateY(0) scale(1.05, .95); } }
+body.ladeado #cara { transform: rotate(-9deg); transition: transform .35s cubic-bezier(.3, 1.5, .5, 1); }
+body.ladeado.otro-lado #cara { transform: rotate(9deg); }
+body.temblor #cara { animation: temblor .08s linear infinite alternate; }
+@keyframes temblor { from { transform: translateX(-5px) rotate(-1deg); } to { transform: translateX(5px) rotate(1deg); } }
+body.estirar #cara { animation: estirar 1.6s ease-in-out; }
+@keyframes estirar { 0%, 100% { transform: none; } 40%, 60% { transform: scale(.94, 1.1) translateY(-10px); } }
+#cara { transition: transform .35s ease; }
+/* Respira más que en el panel: sube y baja y se infla un poquito */
+#ojos { animation: respirar 3.2s ease-in-out infinite !important; }
+@keyframes respirar { 0%, 100% { transform: translateY(2px) scale(1); } 50% { transform: translateY(-9px) scale(1.03); } }
+#mirada { transition: transform .25s cubic-bezier(.3, 1.4, .5, 1) !important; }
