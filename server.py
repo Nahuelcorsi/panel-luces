@@ -23,10 +23,13 @@ import urllib.request
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import tiempo_real
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(BASE, "web")
-PUERTO = 8080
+PUERTO = int(os.environ.get("PANEL_PUERTO") or 8080)
 DEMO = "--demo" in sys.argv
+CANAL = tiempo_real.Canal()   # pantallas conectadas por WebSocket (ver tiempo_real.py)
 TIPOS = {".html": "text/html; charset=utf-8", ".svg": "image/svg+xml",
          ".webmanifest": "application/manifest+json", ".js": "text/javascript", ".css": "text/css"}
 
@@ -34,38 +37,66 @@ if not DEMO:
     import tinytuya
 
 
-class LuzFalsa:
+class RecuerdaBrillo:
+    """El apagado gradual deja la lámpara en 1 %. Acá se recuerda cómo estaba antes, para que la próxima vez que la
+    prendas vuelva así y no casi a oscuras."""
+    al_prender = None
+
+    def _con_recuerdo(self, cambios):
+        antes = self.al_prender
+        if not antes:
+            return cambios
+        if "color" in cambios or "blanco" in cambios:
+            return {**cambios, "brillo": cambios.get("brillo") or antes["brillo"]}
+        if cambios.get("encendida") and not cambios.get("brillo"):
+            return dict(antes)
+        return cambios
+
+
+class LuzFalsa(RecuerdaBrillo):
     """Luz simulada para el modo demo."""
 
     def __init__(self, nombre, ident):
         self.nombre, self.id = nombre, ident
         self.encendida, self.brillo, self.color = True, 80, "#ffb347"
+        self.blanco = None   # 0-100 si está en modo blanco; None si está en modo color
 
     def estado(self):
-        return {"id": self.id, "nombre": self.nombre, "online": True,
-                "encendida": self.encendida, "brillo": self.brillo, "color": self.color}
+        return {"id": self.id, "nombre": self.nombre, "online": True, "encendida": self.encendida,
+                "brillo": self.al_prender["brillo"] if self.al_prender else self.brillo, "color": self.color}
 
-    def aplicar(self, cambios):
+    def aplicar(self, cambios, si=None):
+        if si and not si():
+            return
+        cambios = self._con_recuerdo(cambios)
+        if cambios.get("encendida"):
+            self.al_prender = None
         if "encendida" in cambios:
             self.encendida = bool(cambios["encendida"])
         if "brillo" in cambios:
             self.brillo = int(cambios["brillo"])
         if "color" in cambios:
-            self.color = cambios["color"]
+            self.color, self.blanco = cambios["color"], None
         if "blanco" in cambios:
+            self.blanco = max(0, min(100, int(cambios["blanco"])))
             self.color = ("#ffb86b", "#fff1dc", "#cfe3ff")[min(2, int(cambios["blanco"]) // 34)]
 
     def rapido(self, color, brillo):
         self.aplicar({"encendida": False} if brillo <= 0 else {"encendida": True, "color": color, "brillo": brillo})
 
 
+def tono_blanco(temperatura):
+    """Color con el que se muestra un blanco: 0 = cálido, 100 = frío."""
+    t = min(1, max(0, temperatura / 100))
+    cal, fri = (255, 184, 107), (207, 227, 255)
+    return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(cal, fri))
+
+
 def color_hex(estado):
     """Color a mostrar. En modo color viene como HSV hexadecimal (HHHHSSSSVVVV); en blanco, un tono cálido."""
     c = estado.get("colour")
     if estado.get("mode") != "colour" or not isinstance(c, str) or len(c) != 12:
-        t = min(1, max(0, (estado.get("colourtemp") or 0) / 1000))
-        cal, fri = (255, 184, 107), (207, 227, 255)
-        return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(cal, fri))
+        return tono_blanco((estado.get("colourtemp") or 0) / 10)
     h, s = int(c[0:4], 16) / 360, int(c[4:8], 16) / 1000
     r, g, b = colorsys.hsv_to_rgb(h, s, 1)
     return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
@@ -80,8 +111,23 @@ def brillo_real(estado):
     return max(1, round((estado.get("brightness") or 1000) / 10))
 
 
-class LuzTuya:
-    """Luz real controlada por la red local con TinyTuya."""
+class SinConexion(RuntimeError):
+    """La luz no contestó, así que el cambio no se hizo."""
+
+
+# TinyTuya no lanza un error si la luz no contesta: lo devuelve. Estos son los de "no llegó" (conexión, espera
+# vencida, fuera de la red, clave o versión); sin mirarlos, el despertador creía haber prendido una luz desenchufada.
+ERRORES_DE_RED = ("901", "902", "905", "914")
+CADA_CUANTO_SEG = 5        # cada cuánto se le pregunta a cada luz cómo está
+CADA_CUANTO_CAIDA_SEG = 15   # a una que no contesta, menos seguido
+PRIMERA_ESPERA_SEG = 4     # recién arrancado todavía no se sabe nada: cuánto se espera la primera respuesta
+
+
+class LuzTuya(RecuerdaBrillo):
+    """Luz real controlada por la red local con TinyTuya.
+
+    Preguntarle a una luz tarda (y varios segundos si está desenchufada), así que de eso se ocupa un hilo por luz
+    (vigilar) y estado() contesta al instante con lo último que se supo."""
 
     def __init__(self, datos):
         self.datos = datos
@@ -97,6 +143,10 @@ class LuzTuya:
         self.pendiente, self.mandando = None, False
         self.ultimo_estado = None
         self.buscando, self.ultima_busqueda = False, 0
+        self.blanco = None   # 0-100 si está en modo blanco; None si está en modo color
+        self.online = False
+        self.ya_se_sabe = threading.Event()   # llegó la primera respuesta
+        self.preguntar_ya = threading.Event()
 
     def reubicar(self):
         """Si la luz no contesta, puede que el router le haya dado otra dirección (IP), por ejemplo después de un
@@ -187,42 +237,100 @@ class LuzTuya:
             self.dev = dev
         return self.dev
 
-    def estado(self):
-        base = {"id": self.id, "nombre": self.nombre}
-        if self.ultimo_estado and time.time() - self.ultimo_rapido < 5:
-            # Durante la música o un efecto no se le pregunta: la luz anda lenta y cada consulta atrasa los cambios
-            return self.ultimo_estado
-        try:
-            with self.lock:
-                e = self._conectar().state()
-            if "Error" in e:
-                self.reubicar()
-                return {**base, "online": False}
-            self.brillo = brillo_real(e)
-            self.ultimo_estado = {**base, "online": True, "encendida": bool(e.get("is_on")),
-                                  "brillo": self.brillo, "color": color_hex(e)}
-            return self.ultimo_estado
-        except Exception:
-            self.reubicar()
-            return {**base, "online": False}
+    def vigilar(self):
+        """Hilo propio de la luz: le pregunta cada tanto cómo está. Si cambió por afuera (la app Smart Life, la llave
+        de la pared), avisa a las pantallas conectadas."""
+        while True:
+            antes = self.estado() if self.ya_se_sabe.is_set() else None
+            self.consultar()
+            if antes is not None and self.estado() != antes:
+                avisar_luces([self.id])
+            if self.preguntar_ya.wait(CADA_CUANTO_SEG if self.online else CADA_CUANTO_CAIDA_SEG):
+                time.sleep(.5)   # que la luz termine de cambiar; de paso junta varios cambios seguidos
+                self.preguntar_ya.clear()
 
-    def aplicar(self, cambios):
+    def consultar(self, igual=False):
+        """Le pregunta a la luz cómo está y lo guarda. Es lo que tarda."""
+        if not igual and self.ultimo_estado and time.time() - self.ultimo_rapido < 5:
+            return   # durante la música o un efecto no: la luz anda lenta y cada consulta atrasa los cambios
+        with self.lock:   # se guarda con el candado puesto: así una respuesta vieja no pisa un cambio nuevo
+            try:
+                e = self._conectar().state()
+                if "Error" in e:
+                    raise SinConexion(str(e["Error"]))
+                self.brillo = brillo_real(e)
+                self.blanco = None if e.get("mode") == "colour" else round(min(1000, max(0, e.get("colourtemp") or 0)) / 10)
+                if e.get("is_on"):   # la prendieron por otro lado (Smart Life, la llave)
+                    self.al_prender = None
+                self._guardar(bool(e.get("is_on")), color_hex(e))
+            except Exception:
+                self._se_cayo()
+            finally:
+                self.ya_se_sabe.set()
+
+    def _se_cayo(self):   # con el candado puesto
+        self.online = False
+        self.ya_se_sabe.set()
+        olvidar_enviado(self.id)   # si vuelve, vuelve apagada o como sea: la rutina en curso se la manda de nuevo
+        self.reubicar()
+
+    def _guardar(self, encendida, color):
+        self.ultimo_estado = {"id": self.id, "nombre": self.nombre, "online": True, "encendida": encendida,
+                              "brillo": self.brillo, "color": color}
+        self.online = True
+
+    def estado(self):
+        """Lo último que se supo de la luz, sin ir a preguntarle."""
+        self.ya_se_sabe.wait(PRIMERA_ESPERA_SEG)
+        if self.online and self.ultimo_estado:
+            antes = self.al_prender
+            return {**self.ultimo_estado, "brillo": antes["brillo"]} if antes else dict(self.ultimo_estado)
+        return {"id": self.id, "nombre": self.nombre, "online": False}
+
+    def _ver(self, respuesta):
+        if isinstance(respuesta, dict) and str(respuesta.get("Err")) in ERRORES_DE_RED:
+            raise SinConexion("sin conexión")
+
+    def aplicar(self, cambios, si=None):
+        """Cambia la luz; lanza SinConexion si no contestó. `si` se mira justo antes de mandar, con el candado puesto:
+        si da falso no se hace nada (para que una rutina no pise lo que acabás de tocar)."""
         with self.lock:
-            dev = self._conectar()
-            brillo = max(1, min(100, int(cambios.get("brillo") or self.brillo)))
-            if "color" in cambios:
-                # En modo color el brillo va dentro del color: se manda junto, así elegir un color no lo sube al 100%
-                c = cambios["color"].lstrip("#")
-                h, s, _ = colorsys.rgb_to_hsv(int(c[0:2], 16) / 255, int(c[2:4], 16) / 255, int(c[4:6], 16) / 255)
-                dev.set_hsv(h, s, brillo / 100)
-            elif "blanco" in cambios:
-                dev.set_white_percentage(brillo, max(0, min(100, int(cambios["blanco"]))))
-            elif "brillo" in cambios:
-                dev.set_brightness_percentage(brillo)
-            if "color" in cambios or "blanco" in cambios or "brillo" in cambios:
-                self.brillo = brillo
-            if "encendida" in cambios:
-                (dev.turn_on if cambios["encendida"] else dev.turn_off)()
+            if si and not si():
+                return
+            try:
+                self._aplicar(self._con_recuerdo(cambios))
+                if cambios.get("encendida"):
+                    self.al_prender = None
+            except (ValueError, TypeError, KeyError):   # una orden mal escrita no es una luz caída
+                raise
+            except Exception as e:
+                self._se_cayo()
+                raise e if isinstance(e, SinConexion) else SinConexion(str(e) or "sin conexión") from e
+            finally:
+                self.preguntar_ya.set()   # confirmar enseguida cómo quedó
+
+    def _aplicar(self, cambios):
+        dev = self._conectar()
+        brillo = max(1, min(100, int(cambios.get("brillo") or self.brillo)))
+        antes = self.ultimo_estado or {}
+        encendida, color, blanco = antes.get("encendida", False), antes.get("color", "#ffb347"), self.blanco
+        if "color" in cambios:
+            # En modo color el brillo va dentro del color: se manda junto, así elegir un color no lo sube al 100%
+            color, blanco = cambios["color"].lower(), None
+            c = color.lstrip("#")
+            h, s, _ = colorsys.rgb_to_hsv(int(c[0:2], 16) / 255, int(c[2:4], 16) / 255, int(c[4:6], 16) / 255)
+            self._ver(dev.set_hsv(h, s, brillo / 100))
+        elif "blanco" in cambios:
+            blanco = max(0, min(100, int(cambios["blanco"])))
+            color = tono_blanco(blanco)
+            self._ver(dev.set_white_percentage(brillo, blanco))
+        elif "brillo" in cambios:
+            self._ver(dev.set_brightness_percentage(brillo))
+        if "encendida" in cambios:
+            encendida = bool(cambios["encendida"])
+            self._ver((dev.turn_on if encendida else dev.turn_off)())
+        self.brillo, self.blanco = brillo, blanco
+        self._guardar(encendida, color)
 
 
 LOCK_DEVICES = threading.Lock()
@@ -287,6 +395,9 @@ class Grupo:
     def estado(self):
         """Prendido si alguna está prendida; brillo y color de la primera prendida (o de la primera que responda)."""
         estados, _ = en_paralelo(lambda l: l.estado(), self.luces())
+        return self.estado_desde(estados)
+
+    def estado_desde(self, estados):
         online = [e for e in estados if e and e.get("online")]
         prendidas = [e for e in online if e["encendida"]]
         ref = (prendidas or online or [{}])[0]
@@ -295,9 +406,10 @@ class Grupo:
 
     def aplicar(self, cambios):
         """Manda el cambio a todas al mismo tiempo, así se prenden juntas y no de a una."""
-        _, fallas = en_paralelo(lambda l: l.aplicar(dict(cambios)), self.luces())
-        if fallas:
-            raise RuntimeError("no pude cambiar " + ", ".join(fallas))
+        luces = self.luces()
+        _, fallas = en_paralelo(lambda l: l.aplicar(dict(cambios)), luces)
+        if fallas and len(fallas) == len(luces):   # con una desenchufada, las demás igual cambiaron
+            raise SinConexion("no pude cambiar " + ", ".join(fallas))
 
 
 def cargar_grupos():
@@ -359,7 +471,8 @@ CORRIENDO = {}   # id de sala -> {"efecto": nombre, "parar": Event}
 
 
 def parar_efectos(ids):
-    """Corta los efectos que usan alguna de estas luces."""
+    """Corta los efectos que usan alguna de estas luces, y las saca del apagado gradual."""
+    soltar_dormir(ids)
     for sala, e in list(CORRIENDO.items()):
         if set(ids) & set(GRUPOS[sala].ids):
             e["parar"].set()
@@ -543,7 +656,9 @@ CLIMA = Cache(10 * 60, calcular_clima)
 
 RUTA_AJUSTES = os.path.join(BASE, "ajustes-demo.json" if DEMO else "ajustes.json")
 AJUSTES_BASE = {
-    "despertador": {"activo": False, "hora": "06:30", "dias": [1, 2, 3, 4, 5, 6], "luces": None, "minutos": 20},
+    "despertador": {"activo": False, "hora": "06:30", "dias": [1, 2, 3, 4, 5, 6], "luces": None, "minutos": 20,
+                    "sonido": "siempre"},   # siempre | falla (solo si alguna luz no anduvo) | nunca
+    "dormir": {"luces": None, "minutos": 20},
     "trabajo": {"activo": False, "luces": None, "minutos": 30},
 }
 LOCK_AJUSTES = threading.Lock()
@@ -571,11 +686,19 @@ def guardar_ajustes(nuevos):
         d = ajustes["despertador"]
         h, m = (int(x) for x in d["hora"].split(":"))
         d["hora"] = f"{h % 24:02d}:{m % 60:02d}"
+        if d["sonido"] not in ("siempre", "falla", "nunca"):
+            raise ValueError("sonido desconocido")
         for modo in ajustes.values():
             modo["minutos"] = max(1, min(120, int(modo["minutos"])))
-        with open(RUTA_AJUSTES, "w", encoding="utf-8") as f:
-            json.dump(ajustes, f, ensure_ascii=False, indent=2)
+        guardar_json(RUTA_AJUSTES, ajustes)
         return ajustes
+
+
+def guardar_json(ruta, datos):
+    """Escribe aparte y recién al final reemplaza: si el celu se apaga en el medio, no queda un archivo cortado."""
+    with open(ruta + ".nuevo", "w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False, indent=2)
+    os.replace(ruta + ".nuevo", ruta)
 
 
 def mezclar(a, b, t):
@@ -601,28 +724,70 @@ def semaforo(p):
 
 ENVIADO = {}   # (modo, id de luz) -> último cambio mandado, para no repetir lo mismo cada vuelta
 # Lo que está haciendo cada rutina, para mostrarlo en el panel y entender qué pasó si algo falla
-ESTADO = {"despertador": {}, "trabajo": {}}
+ESTADO = {"despertador": {}, "trabajo": {}, "dormir": {}}
+
+
+def olvidar_enviado(ident):
+    for clave in list(ENVIADO):
+        if clave[1] == ident:
+            ENVIADO.pop(clave, None)
 
 
 def anotar(texto):
     print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), texto, flush=True)
 
 
+# ---- Aviso de luces por WebSocket ----
+# Cada vez que una luz cambia (desde el panel, la botonera, una rutina o el amigo) se manda su estado nuevo a todas las
+# pantallas conectadas. Se espera un ratito (AVISO_LUCES_SEG) para juntar cambios seguidos, por ejemplo mientras
+# deslizás el brillo, y mandar uno solo. Los cambios hechos desde la app Smart Life no pasan por acá: para eso las
+# pantallas igual refrescan cada tanto.
+AVISO_LUCES_SEG = 0.4
+LUCES_A_AVISAR = {"ids": set(), "timer": None}
+LOCK_AVISO_LUCES = threading.Lock()
+
+
+def avisar_luces(ids):
+    if not CANAL.lista():
+        return
+    with LOCK_AVISO_LUCES:
+        LUCES_A_AVISAR["ids"].update(ids)
+        if LUCES_A_AVISAR["timer"]:
+            LUCES_A_AVISAR["timer"].cancel()
+        LUCES_A_AVISAR["timer"] = threading.Timer(AVISO_LUCES_SEG, _mandar_luces)
+        LUCES_A_AVISAR["timer"].daemon = True
+        LUCES_A_AVISAR["timer"].start()
+
+
+def _mandar_luces():
+    with LOCK_AVISO_LUCES:
+        ids, LUCES_A_AVISAR["ids"], LUCES_A_AVISAR["timer"] = LUCES_A_AVISAR["ids"], set(), None
+    grupos = [g for g in GRUPOS.values() if ids & set(g.ids)]
+    todas = ids | {i for g in grupos for i in g.ids}   # para el estado del grupo hacen falta todas sus luces
+    luces = [LUCES[i] for i in todas if i in LUCES]
+    estados, _ = en_paralelo(lambda l: l.estado(), luces)
+    por_id = {l.id: e for l, e in zip(luces, estados) if e}
+    CANAL.avisar("luces", luces=[e for i, e in por_id.items() if i in ids],
+                 grupos=[g.estado_desde([por_id.get(i) for i in g.ids]) for g in grupos])
+
+
 def aplicar_a(ids, cambios, modo):
-    parar_efectos(ids)   # las rutinas mandan sobre los efectos
-    for ident in ids:
-        luz = LUCES.get(ident)
-        if luz is None or ENVIADO.get((modo, ident)) == cambios:
-            continue
-        try:
-            luz.aplicar(cambios)
-            ENVIADO[(modo, ident)] = cambios
-            if modo in ESTADO:
-                ESTADO[modo].update(ultimo=datetime.now().astimezone().isoformat(timespec="seconds"), error=None)
-        except Exception as e:
-            anotar(f"{modo}: no pude cambiar {luz.nombre}: {e}")
-            if modo in ESTADO:
-                ESTADO[modo]["error"] = f"{luz.nombre}: {e}"
+    """Una rutina cambia estas luces, todas a la vez. La que falla queda para reintentar en la próxima vuelta."""
+    parar_efectos(ids)   # las rutinas mandan sobre los efectos y el apagado gradual
+    luces = [LUCES[i] for i in ids if i in LUCES and ENVIADO.get((modo, i)) != cambios]
+
+    def una(luz):
+        luz.aplicar(cambios)
+        ENVIADO[(modo, luz.id)] = cambios
+    _, fallas = en_paralelo(una, luces)
+    if fallas:
+        anotar(f"{modo}: no pude cambiar {', '.join(fallas)}")
+    if modo in ESTADO:
+        ESTADO[modo]["error"] = ", ".join(fallas) or None
+        if len(fallas) < len(luces):
+            ESTADO[modo]["ultimo"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    avisar_luces(ids)
+    return not fallas
 
 
 def parpadear(ids, veces=4):
@@ -647,14 +812,15 @@ def vuelta_automatica(ahora):
         h, m = (int(x) for x in d["hora"].split(":"))
         hora = ahora.replace(hour=h, minute=m, second=0, microsecond=0)
         inicio = hora - timedelta(minutes=d["minutos"])
-        if inicio <= ahora <= hora + timedelta(minutes=2):
+        gracia = hora + timedelta(minutes=5)   # si a la hora una luz no contesta, se insiste un rato más
+        if inicio <= ahora <= gracia:
             p = min(1, (ahora - inicio) / (hora - inicio))
             ESTADO["despertador"].update(avance=round(p, 3), hasta=hora.isoformat(timespec="seconds"))
-            aplicar_a(d["luces"], amanecer(p), "despertador")
-            if ahora >= hora:
+            salio = aplicar_a(d["luces"], amanecer(p), "despertador")
+            if ahora >= hora and (salio or ahora >= gracia - timedelta(seconds=30)):
                 HECHO.add(("despertador", ahora.date()))
                 ESTADO["despertador"]["avance"] = None
-                anotar("despertador: terminado")
+                anotar("despertador: terminado" + ("" if salio else " (con luces que no contestaron)"))
     t = a["trabajo"]
     if t["activo"]:
         v = VIAJE.obtener()
@@ -691,6 +857,170 @@ def bucle_automatico():
         time.sleep(10)
 
 
+# ---- Apagado gradual ("me voy a dormir") ----
+# El amanecer al revés: las luces que están prendidas bajan de a poco, cada una con su color, y al final se apagan.
+# Si tocás una en el medio, esa queda como la pusiste y las demás siguen.
+
+DORMIR = {"tanda": None}   # {"ids": luces que siguen bajando, "parar": Event} o None
+LOCK_DORMIR = threading.Lock()
+
+
+def foto_luz(luz):
+    """Cómo está la luz ahora, escrito como la orden que la vuelve a dejar así. None si no contesta."""
+    if time.time() - getattr(luz, "ultimo_rapido", 0) < 15:
+        luz.consultar(igual=True)   # venía de un efecto o de la música: lo guardado es de antes
+    e = luz.estado()
+    if not e.get("online"):
+        return None
+    if not e["encendida"]:
+        return {"encendida": False}
+    modo = {"color": e["color"]} if luz.blanco is None else {"blanco": luz.blanco}
+    return {"encendida": True, "brillo": e["brillo"], **modo}
+
+
+def fotos_de(ids):
+    fotos, _ = en_paralelo(foto_luz, [LUCES[i] for i in ids])
+    return {i: f for i, f in zip(ids, fotos) if f}
+
+
+def soltar_dormir(ids):
+    """Estas luces las tocó alguien (o las usa otra rutina): el apagado gradual no las maneja más."""
+    with LOCK_DORMIR:
+        tanda = DORMIR["tanda"]
+        if tanda:
+            tanda["ids"] -= set(ids)
+            if not tanda["ids"]:
+                _terminar_dormir()
+
+
+def _terminar_dormir():   # con LOCK_DORMIR puesto
+    DORMIR["tanda"]["parar"].set()
+    DORMIR["tanda"] = None
+    ESTADO["dormir"].update(avance=None, hasta=None)
+
+
+def cancelar_dormir():
+    with LOCK_DORMIR:
+        if DORMIR["tanda"]:
+            _terminar_dormir()
+
+
+def empezar_dormir(ids, minutos):
+    """Devuelve cuántas luces van a bajar (solo las que están prendidas)."""
+    ids = [i for i in ids if i in LUCES]
+    parar_efectos(ids)
+    cancelar_dormir()
+    fotos = {i: f for i, f in fotos_de(ids).items() if f["encendida"]}
+    if not fotos:
+        return 0
+    tanda = {"ids": set(fotos), "parar": threading.Event()}
+    segundos = minutos * 60
+    with LOCK_DORMIR:
+        if DORMIR["tanda"]:
+            _terminar_dormir()
+        DORMIR["tanda"] = tanda
+        ESTADO["dormir"].update(avance=0, error=None, hasta=(datetime.now().astimezone() + timedelta(seconds=segundos))
+                                .isoformat(timespec="seconds"))
+    threading.Thread(target=_bajar_luces, args=(tanda, fotos, segundos), daemon=True).start()
+    anotar(f"dormir: bajo {len(fotos)} luces en {minutos} min")
+    return len(fotos)
+
+
+def _bajar_luces(tanda, fotos, segundos):
+    empezo, mandado = time.monotonic(), {}
+    fin = empezo + segundos
+    paso = min(10, segundos / 20)
+    while not tanda["parar"].wait(paso):
+        ahora = time.monotonic()
+        p = min(1, (ahora - empezo) / segundos)
+
+        def una(luz):
+            orden = {"encendida": False} if p >= 1 else {**fotos[luz.id], "brillo": max(1, round(fotos[luz.id]["brillo"] * (1 - p)))}
+            if mandado.get(luz.id) == orden:
+                return
+            if hasattr(luz, "consultar"):
+                luz.consultar()
+            e = luz.estado()
+            if e["online"] and not e["encendida"]:   # la apagaron por otro lado: no volver a prenderla
+                luz.al_prender = fotos[luz.id]
+                return soltar_dormir([luz.id])
+            luz.aplicar(orden, si=lambda: luz.id in tanda["ids"] and not tanda["parar"].is_set())
+            mandado[luz.id] = orden
+            if p >= 1 and luz.id in tanda["ids"]:
+                luz.al_prender = fotos[luz.id]
+        ids = list(tanda["ids"])
+        _, fallas = en_paralelo(una, [LUCES[i] for i in ids])
+        avisar_luces(ids)
+        with LOCK_DORMIR:
+            if DORMIR["tanda"] is not tanda:
+                return
+            ESTADO["dormir"].update(avance=round(p, 3), error=", ".join(fallas) or None)
+            if p >= 1 and (not fallas or ahora > fin + 60):   # si una no contesta, se insiste un minuto
+                _terminar_dormir()
+                anotar("dormir: listo" + (f" (no contestaron {', '.join(fallas)})" if fallas else ""))
+                return
+
+
+# ---- Escenas propias: "guardar así" ----
+# escenas.json: [{"id", "nombre", "luces": {id de luz: orden}}]. Cada luz se guarda con su color, su brillo o apagada.
+
+RUTA_ESCENAS = os.path.join(BASE, "escenas-demo.json" if DEMO else "escenas.json")
+LOCK_ESCENAS = threading.Lock()
+MAX_ESCENAS = 12
+
+
+def leer_escenas():
+    if not os.path.exists(RUTA_ESCENAS):
+        return []
+    with open(RUTA_ESCENAS, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def escena_propia(nombre):
+    return next((e for e in leer_escenas() if sin_tildes(e["nombre"]) == sin_tildes(nombre)), None)
+
+
+def guardar_escena(nombre, ids):
+    """Guarda cómo están ahora esas luces. Con un nombre que ya existe, la reemplaza."""
+    nombre = " ".join(str(nombre).split())[:16]
+    if not nombre:
+        raise ValueError("Poné un nombre")
+    if sin_tildes(nombre) in ESCENAS:
+        raise ValueError(f"«{nombre}» ya es una escena del panel")
+    fotos = fotos_de([i for i in ids if i in LUCES])
+    if not fotos:
+        raise ValueError("Ninguna de esas luces contesta")
+    with LOCK_ESCENAS:
+        lista = leer_escenas()
+        e = next((e for e in lista if sin_tildes(e["nombre"]) == sin_tildes(nombre)), None)
+        if e:
+            # la que ahora no contesta queda como estaba guardada, en vez de perderse
+            e.update(nombre=nombre, luces={**{i: f for i, f in e["luces"].items() if i in ids}, **fotos})
+        elif len(lista) >= MAX_ESCENAS:
+            raise ValueError(f"Hasta {MAX_ESCENAS} escenas: borrá alguna")
+        else:
+            lista.append({"id": uuid.uuid4().hex[:8], "nombre": nombre, "luces": fotos})
+        guardar_json(RUTA_ESCENAS, lista)
+        return lista
+
+
+def borrar_escena(ident):
+    with LOCK_ESCENAS:
+        lista = [e for e in leer_escenas() if e["id"] != ident]
+        guardar_json(RUTA_ESCENAS, lista)
+        return lista
+
+
+def aplicar_escena(escena):
+    """Devuelve las luces que no contestaron."""
+    luces = [LUCES[i] for i in escena["luces"] if i in LUCES]
+    ids = [l.id for l in luces]
+    parar_efectos(ids)
+    _, fallas = en_paralelo(lambda l: l.aplicar(dict(escena["luces"][l.id])), luces)
+    avisar_luces(ids)
+    return fallas
+
+
 def probar(modo, ids):
     """Versión rápida para ver cómo queda: el despertador en 30 s y el modo trabajo en 20 s más el parpadeo."""
     pasos, funcion = (15, amanecer) if modo == "despertador" else (10, semaforo)
@@ -702,13 +1032,14 @@ def probar(modo, ids):
     ENVIADO.clear()
 
 
-# ---- Rickuel: el cerebro del panel ----
-# La página de Rickuel (web/rickuel/) le manda la charla a /cerebro. Acá se arma el contexto de la casa, se elige
+# ---- El amigo: el cerebro del panel ----
+# La página del amigo (web/amigo/) le manda la charla a /cerebro. Acá se arma el contexto de la casa, se elige
 # el cerebro que responda (la PC con Ollama si está prendida, si no Gemini) y se ejecutan las acciones que pida.
-# rickuel.json (en .gitignore) guarda la IP de la PC y la clave de Gemini; ver rickuel.example.json.
+# amigo.json (en .gitignore) guarda la IP de la PC, la clave de Gemini y el nombre; ver amigo.example.json.
 
-RUTA_RICKUEL = os.path.join(BASE, "rickuel.json")
-RUTA_CHARLAS = os.path.join(BASE, "charlas-demo.jsonl" if DEMO else "charlas.jsonl")
+RUTA_AMIGO = os.path.join(BASE, "amigo.json")
+NOMBRE_AMIGO = "Licenciado Capsulito"   # si amigo.json no trae "nombre"
+RUTA_CHARLAS = os.path.join(BASE, "amigo-charlas-demo.jsonl" if DEMO else "amigo-charlas.jsonl")
 LOCK_CHARLAS = threading.Lock()
 MAX_ACCIONES = 6
 LOCAL_CAIDO = {"hasta": 0}   # si la PC no responde, no se vuelve a probar durante un rato (para no demorar cada charla)
@@ -722,9 +1053,9 @@ ESCENAS = {
 }
 BLANCOS = {"calido": 0, "neutro": 50, "frio": 100}
 
-# Memoria: datos duraderos que Rickuel recuerda de Nahuel y de la casa (memoria.json, en .gitignore).
-# Los guarda cuando Nahuel se lo pide o cuenta algo duradero; se ven y se borran desde la pantalla de Rickuel.
-RUTA_MEMORIA = os.path.join(BASE, "memoria-demo.json" if DEMO else "memoria.json")
+# Memoria: datos duraderos que el amigo recuerda de Nahuel y de la casa (amigo-memoria.json, en .gitignore).
+# Los guarda cuando Nahuel se lo pide o cuenta algo duradero; se ven y se borran desde su pantalla.
+RUTA_MEMORIA = os.path.join(BASE, "amigo-memoria-demo.json" if DEMO else "amigo-memoria.json")
 LOCK_MEMORIA = threading.Lock()
 MAX_RECUERDOS = 60
 MAX_LARGO = 160
@@ -807,8 +1138,8 @@ Ejemplo: [memoria:Nahuel prefiere la luz cálida de noche]
 Si te pide que olvides algo: [olvidar:palabra clave]. No guardes charla pasajera, claves, contraseñas ni datos de tarjetas,
 ni algo que ya figura en lo que recordás.
 Ejemplos:
-Nahuel: "apagá todo" -> "[feliz] Dale, a oscuras como un murciélago, uuurp. [accion:luz|todas|apagar]"
-Nahuel: "¿está prendida la lámpara?" -> "[neutral] Sí, al 80%, ¿no la ves o qué?"
+Nahuel: "apagá todo" -> "[feliz] ¡Listo, todo a oscuras! [accion:luz|todas|apagar]"
+Nahuel: "¿está prendida la lámpara?" -> "[neutral] Sí, está prendida al 80%."
 (Esta segunda respuesta no lleva marca porque Nahuel solo preguntó; no repitas esta nota.)
 """
 
@@ -817,10 +1148,10 @@ def sin_tildes(t):
     return "".join(c for c in unicodedata.normalize("NFD", t) if not unicodedata.combining(c)).lower().strip()
 
 
-def cargar_rickuel():
-    if not os.path.exists(RUTA_RICKUEL):
+def cargar_amigo():
+    if not os.path.exists(RUTA_AMIGO):
         return {}
-    with open(RUTA_RICKUEL, encoding="utf-8") as f:
+    with open(RUTA_AMIGO, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -831,7 +1162,7 @@ def resumen_luz(e):
 
 
 def contexto_casa():
-    """Estado de la casa que se le pasa a Rickuel en cada charla."""
+    """Estado de la casa que se le pasa al amigo en cada charla."""
     ahora = datetime.now().astimezone()
     dias = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
     lineas = [f"Ahora es {dias[ahora.weekday()]} {ahora:%d/%m/%Y %H:%M}.", "Luces:"]
@@ -839,6 +1170,9 @@ def contexto_casa():
     for g in GRUPOS.values():   # pedirle "living" maneja todas las del grupo juntas
         lineas.append(f"Grupo «{g.nombre}»: " + ", ".join(l.nombre for l in g.luces()))
     try:
+        propias = [e["nombre"] for e in leer_escenas()]
+        if propias:
+            lineas.append("Escenas que guardó Nahuel (se piden igual que las otras): " + ", ".join(propias) + ".")
         v = VIAJE.obtener()
         if v.get("ok"):
             lineas.append(f"Para llegar al trabajo a las {datetime.fromisoformat(v['llegada']):%H:%M} tiene que salir a las "
@@ -852,7 +1186,7 @@ def contexto_casa():
         lineas.append(f"Despertador: {'activado a las ' + d['hora'] if d['activo'] else 'apagado'}. "
                       f"Modo trabajo: {'activado' if a['trabajo']['activo'] else 'apagado'}.")
     except Exception as e:
-        anotar(f"rickuel: no pude armar todo el contexto: {e}")
+        anotar(f"amigo: no pude armar todo el contexto: {e}")
     return "\n".join(lineas)
 
 
@@ -866,8 +1200,11 @@ def luces_por_nombre(nombre):
 
 
 def ejecutar_accion(partes):
-    """Ejecuta una acción pedida por Rickuel. Solo se aceptan las de la lista; devuelve (ok, detalle)."""
+    """Ejecuta una acción pedida por el amigo. Solo se aceptan las de la lista; devuelve (ok, detalle)."""
     tipo = sin_tildes(partes[0]) if partes else ""
+    if tipo == "escena" and len(partes) >= 2 and (propia := escena_propia(partes[1])):
+        fallas = aplicar_escena(propia)
+        return (not fallas), ", ".join(fallas)
     if tipo == "escena" and len(partes) >= 2 and sin_tildes(partes[1]) in ESCENAS:
         cambios = ESCENAS[sin_tildes(partes[1])]
         luces = list(LUCES.values())
@@ -898,6 +1235,7 @@ def ejecutar_accion(partes):
         luz.aplicar(c)
     parar_efectos([l.id for l in luces])
     _, fallas = en_paralelo(una, luces)   # todas a la vez, así un grupo cambia junto
+    avisar_luces([l.id for l in luces])
     return (not fallas), ", ".join(fallas)
 
 
@@ -919,7 +1257,7 @@ def sacar_acciones(crudo):
             partes = [p.strip() for p in m.split("|")]
             ok, detalle = ejecutar_accion(partes)
         hechas.append({"accion": "|".join(partes), "ok": ok, "detalle": detalle})
-        anotar(f"rickuel: {'|'.join(partes)} -> {'ok' if ok else 'falló: ' + detalle}")
+        anotar(f"amigo: {'|'.join(partes)} -> {'ok' if ok else 'falló: ' + detalle}")
     texto = " ".join(MARCA.sub("", crudo).split())
     fallas = [h["detalle"] for h in hechas if not h["ok"] and h["detalle"]]
     if fallas:
@@ -936,7 +1274,20 @@ def pedir_post(url, cuerpo, headers, espera):
         raise RuntimeError(f"{e.code}: {e.read().decode(errors='replace')[:300]}")
 
 
-def pensar_local(cfg, sistema, mensajes):
+def pedir_lineas(url, cuerpo, headers, espera):
+    """Como pedir_post, pero va devolviendo la respuesta línea por línea a medida que llega (streaming)."""
+    req = urllib.request.Request(url, data=json.dumps(cuerpo).encode(), headers={"content-type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=espera, context=SSL) as r:
+            for linea in r:
+                linea = linea.decode("utf-8", errors="replace").strip()
+                if linea:
+                    yield linea
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{e.code}: {e.read().decode(errors='replace')[:300]}")
+
+
+def pensar_local(cfg, sistema, mensajes, al_trozo=None):
     """Ollama en la PC de la casa. Si no está prendida falla enseguida (no espera a que venza el timeout)."""
     url = cfg["local_url"].rstrip("/")
     if time.time() < LOCAL_CAIDO["hasta"]:
@@ -947,11 +1298,30 @@ def pensar_local(cfg, sistema, mensajes):
     except OSError:
         LOCAL_CAIDO["hasta"] = time.time() + 30
         raise RuntimeError("la PC no está prendida")
-    d = pedir_post(f"{url}/api/chat", {
-        "model": cfg.get("local_modelo", "gemma3:12b"), "stream": False, "options": {"num_predict": 300},
-        "keep_alive": cfg.get("local_mantener", "30m"),
-        "messages": [{"role": "system", "content": sistema}, *mensajes]}, {}, cfg.get("local_espera", 120))
-    return d.get("message", {}).get("content", "")
+    # Con el modelo ya cargado contesta en ~1,5 s, pero cargarlo tarda más de un minuto: mientras tanto contesta
+    # Gemini y la PC lo va cargando de fondo para la próxima
+    modelo = cfg.get("local_modelo", "gemma3:12b")
+    try:
+        with urllib.request.urlopen(f"{url}/api/ps", timeout=2) as r:
+            cargados = [m.get("name", "") for m in json.load(r).get("models", [])]
+    except Exception:
+        cargados = [modelo]   # si no se puede saber, se prueba igual
+    if modelo not in cargados and f"{modelo}:latest" not in cargados:
+        calentar_local()
+        raise RuntimeError("la PC está cargando el modelo")
+    cuerpo = {"model": cfg.get("local_modelo", "gemma3:12b"), "stream": bool(al_trozo), "options": {"num_predict": 300},
+              "keep_alive": cfg.get("local_mantener", "30m"),
+              "messages": [{"role": "system", "content": sistema}, *mensajes]}
+    if not al_trozo:
+        return pedir_post(f"{url}/api/chat", cuerpo, {}, cfg.get("local_espera", 120)).get("message", {}).get("content", "")
+    # En streaming Ollama manda una línea JSON por pedacito: {"message": {"content": "Ho"}, "done": false}
+    texto = []
+    for linea in pedir_lineas(f"{url}/api/chat", cuerpo, {}, cfg.get("local_espera", 120)):
+        trozo = json.loads(linea).get("message", {}).get("content", "")
+        if trozo:
+            texto.append(trozo)
+            al_trozo(trozo)
+    return "".join(texto)
 
 
 CALENTADO = {"hasta": 0}
@@ -959,7 +1329,7 @@ CALENTADO = {"hasta": 0}
 
 def calentar_local():
     """Carga el modelo de la PC en memoria de antemano: si estaba descargado, la primera respuesta tarda ~1 minuto."""
-    cfg = cargar_rickuel()
+    cfg = cargar_amigo()
     if not cfg.get("local_url") or time.time() < CALENTADO["hasta"]:
         return
     CALENTADO["hasta"] = time.time() + 120
@@ -972,18 +1342,22 @@ def calentar_local():
             pedir_post(f"{url}/api/generate", {"model": cfg.get("local_modelo", "gemma3:12b"),
                                                "keep_alive": cfg.get("local_mantener", "30m")}, {}, 180)
         except Exception as e:
-            anotar(f"rickuel: no pude precargar el modelo: {e}")
+            anotar(f"amigo: no pude precargar el modelo: {e}")
     threading.Thread(target=trabajo, daemon=True).start()
 
 
-def pensar_gemini(cfg, sistema, mensajes):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.get('gemini_modelo', 'gemini-flash-lite-latest')}:generateContent"
+def pensar_gemini(cfg, sistema, mensajes, modelo=None, espera=60, al_trozo=None):
+    base = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo or cfg.get('gemini_modelo', 'gemini-flash-lite-latest')}"
+    url = base + ":generateContent"
     cuerpo = {"systemInstruction": {"parts": [{"text": sistema}]},
               "contents": [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]} for m in mensajes],
-              "generationConfig": {"maxOutputTokens": 800}}
+              # sin pensar de antemano: contesta igual de bien y mucho más rápido
+              "generationConfig": {"maxOutputTokens": 800, "thinkingConfig": {"thinkingLevel": "minimal"}}}
+    if al_trozo:
+        return pensar_gemini_en_trozos(cfg, base, cuerpo, espera, al_trozo)
     for intento in range(3):
         try:
-            d = pedir_post(url, cuerpo, {"x-goog-api-key": cfg["gemini_key"]}, 60)
+            d = pedir_post(url, cuerpo, {"x-goog-api-key": cfg["gemini_key"]}, espera)
             break
         except RuntimeError as e:
             # 503 (alta demanda) y 429 (límite por minuto) suelen pasar solos en unos segundos
@@ -993,45 +1367,140 @@ def pensar_gemini(cfg, sistema, mensajes):
     return "".join(p.get("text", "") for p in d.get("candidates", [{}])[0].get("content", {}).get("parts", []))
 
 
-def pensar_demo(sistema, mensajes):
-    """Cerebro de mentira para probar el panel sin PC ni claves (solo en modo demo)."""
+def pensar_gemini_en_trozos(cfg, base, cuerpo, espera, al_trozo):
+    """streamGenerateContent con alt=sse: cada pedacito llega como una línea "data: {...}" (Server-Sent Events)."""
+    texto = []
+    for intento in range(3):
+        try:
+            for linea in pedir_lineas(base + ":streamGenerateContent?alt=sse", cuerpo, {"x-goog-api-key": cfg["gemini_key"]}, espera):
+                if not linea.startswith("data:"):
+                    continue
+                d = json.loads(linea[5:])
+                for p in d.get("candidates", [{}])[0].get("content", {}).get("parts", []):
+                    if p.get("text") and not p.get("thought"):
+                        texto.append(p["text"])
+                        al_trozo(p["text"])
+            return "".join(texto)
+        except RuntimeError as e:
+            # mismo criterio que sin streaming, pero solo si todavía no salió nada
+            if texto or intento == 2 or not str(e).startswith(("503", "429")):
+                raise
+            time.sleep(2 + intento * 2)
+
+
+def pensar_demo(sistema, mensajes, al_trozo=None):
+    """Cerebro de mentira para probar el panel sin PC ni claves (solo en modo demo). En streaming larga la
+    respuesta de a una palabra, como haría un modelo de verdad."""
+    crudo = respuesta_demo(mensajes)
+    if al_trozo:
+        time.sleep(0.6)   # lo que tardaría en empezar a contestar
+        for palabra in re.findall(r"\S+\s*", crudo):
+            al_trozo(palabra)
+            time.sleep(0.12)
+    return crudo
+
+
+def respuesta_demo(mensajes):
     t = sin_tildes(mensajes[-1]["content"])
     if "apag" in t:
-        return "[enojado] Ya va, uuurp, otra vez a oscuras. [accion:luz|todas|apagar]"
+        return "[neutral] Listo, todo apagado. [accion:luz|todas|apagar]"
     if "prend" in t:
-        return "[feliz] Y se hizo la luz, como yo lo dije. [accion:luz|todas|encender]"
+        return "[feliz] ¡Luces prendidas! [accion:luz|todas|encender]"
     if "cine" in t:
         return "[feliz] Modo cine, che. [accion:escena|cine]"
     if "acordate" in t or "acuerdate" in t:
-        return "[feliz] Anotado, aunque tu memoria es un desastre. [memoria:Nahuel prefiere la luz cálida de noche]"
+        return "[feliz] ¡Anotado! [memoria:Nahuel prefiere la luz cálida de noche]"
     if "olvida" in t:
         return "[neutral] Ya lo borré. [olvidar:luz cálida]"
     if "inventa" in t:
         return "[pensando] Probemos algo raro. [accion:luz|cocina|apagar]"
+    if "cuento" in t or "larg" in t:
+        return ("[feliz] Había una vez un robotito de dos ojitos que vivía en un panel. Cada noche apagaba las luces "
+                "de a una, despacito, para que nadie se asustara. [accion:luz|todas|apagar] Y colorín colorado.")
     return "[pensando] Estoy en modo demo, Nahuel: sin cerebro de verdad."
 
 
 def cerebros_disponibles(cfg):
     orden = []
     if cfg.get("local_url"):
-        orden.append(("local", lambda s, m: pensar_local(cfg, s, m), cfg.get("local_modelo", "gemma3:12b")))
+        orden.append(("local", lambda s, m, t=None: pensar_local(cfg, s, m, t), cfg.get("local_modelo", "gemma3:12b")))
     if cfg.get("gemini_key"):
-        orden.append(("gemini", lambda s, m: pensar_gemini(cfg, s, m), cfg.get("gemini_modelo", "gemini-flash-lite-latest")))
+        # Primero el rápido (~1,5 s en las pruebas del 3/11; el lite tardaba 15-20 s) y el de amigo.json de respaldo
+        rapido = cfg.get("gemini_rapido", "gemini-3.5-flash")
+        orden.append(("gemini", lambda s, m, t=None: pensar_gemini(cfg, s, m, rapido, 20, t), rapido))
+        orden.append(("gemini", lambda s, m, t=None: pensar_gemini(cfg, s, m, al_trozo=t),
+                      cfg.get("gemini_modelo", "gemini-flash-lite-latest")))
+    # Medido el 3/11 desde el celular: Gemini rápido ~2-5 s y la PC ~45 s (con todo el estado de la casa el
+    # modelo tarda en leer). Por eso la PC va de respaldo, salvo que amigo.json diga "primero": "pc".
+    if cfg.get("primero", "gemini") != "pc" and orden and orden[0][0] == "local":
+        orden.append(orden.pop(0))
     if DEMO and not orden:
         orden.append(("demo", pensar_demo, "demo"))
     return orden
 
 
-def pensar(sistema, mensajes):
-    """Prueba los cerebros en orden (PC, después Gemini). Devuelve (texto sin marcas, acciones, cerebro, texto crudo)."""
+class FiltroMarcas:
+    """En streaming, las marcas [accion:...] / [memoria:...] llegan partidas en varios pedacitos. Esto retiene lo que
+    empieza con "[" hasta ver el "]": si era una marca la saca; si no (por ejemplo la emoción "[feliz]") la deja pasar."""
+
+    def __init__(self, salida):
+        self.salida, self.pendiente = salida, ""
+
+    def agregar(self, trozo):
+        self.pendiente += trozo
+        listo = []
+        while self.pendiente:
+            i = self.pendiente.find("[")
+            if i == -1:
+                listo.append(self.pendiente)
+                self.pendiente = ""
+                break
+            listo.append(self.pendiente[:i])
+            j = self.pendiente.find("]", i)
+            if j == -1:
+                if len(self.pendiente) - i > 200:   # demasiado largo para ser una marca: no era
+                    listo.append(self.pendiente[i:])
+                    self.pendiente = ""
+                else:
+                    self.pendiente = self.pendiente[i:]
+                break
+            segmento = self.pendiente[i:j + 1]
+            if not MARCA.fullmatch(segmento):
+                listo.append(segmento)
+            self.pendiente = self.pendiente[j + 1:]
+        texto = "".join(listo)
+        if texto:
+            self.salida(texto)
+
+    def terminar(self):
+        if self.pendiente and not MARCA.fullmatch(self.pendiente):
+            self.salida(self.pendiente)
+        self.pendiente = ""
+
+
+def pensar(sistema, mensajes, al_trozo=None, al_reiniciar=None):
+    """Prueba los cerebros en orden (Gemini, después la PC). Devuelve (texto sin marcas, acciones, cerebro, texto
+    crudo, charla). Con al_trozo va pasando la respuesta de a pedacitos (sin las marcas) mientras se genera; si un
+    cerebro se cae a mitad de camino se llama a al_reiniciar() y el siguiente empieza de cero."""
     errores = []
-    for nombre, usar, modelo in cerebros_disponibles(cargar_rickuel()):
+    for nombre, usar, modelo in cerebros_disponibles(cargar_amigo()):
+        filtro = FiltroMarcas(al_trozo) if al_trozo else None
+        salio = []
+
+        def trozo(t, filtro=filtro, salio=salio):
+            salio.append(t)
+            filtro.agregar(t)
         try:
-            crudo = usar(sistema + "\n" + INSTRUCCIONES_CASA + "\n" + contexto_memoria() +
-                         "\n\nEstado de la casa:\n" + contexto_casa(), mensajes)
+            contexto = (sistema + "\n" + INSTRUCCIONES_CASA + "\n" + contexto_memoria() +
+                        "\n\nEstado de la casa:\n" + contexto_casa())
+            crudo = usar(contexto, mensajes, trozo) if al_trozo else usar(contexto, mensajes)
+            if filtro:
+                filtro.terminar()
         except Exception as e:
             errores.append(f"{nombre}: {e}")
-            anotar(f"rickuel: falló el cerebro {nombre}: {e}")
+            anotar(f"amigo: falló el cerebro {nombre}: {e}")
+            if salio and al_reiniciar:
+                al_reiniciar()
             continue
         if not crudo.strip():
             errores.append(f"{nombre}: respuesta vacía")
@@ -1040,11 +1509,77 @@ def pensar(sistema, mensajes):
         charla = guardar_charla(mensajes[-1]["content"], crudo, nombre, modelo, acciones)
         return texto, acciones, f"{nombre}:{modelo}", crudo, charla
     raise RuntimeError("No tengo cerebro disponible (" + "; ".join(errores) + ")" if errores else
-                       "Falta configurar el cerebro en rickuel.json")
+                       "Falta configurar el cerebro en amigo.json")
+
+
+# La botonera manda lo que le dijiste (WAV) a /api/voz y acá se pasa a texto: primero la PC de la casa
+# (pc/oido_pc.py, Whisper, en "oido_url" de amigo.json o en el puerto 8071 de la PC del cerebro) y, si está
+# apagada o falla, Gemini con la misma clave del cerebro. Devuelve (texto, quién lo entendió).
+OIDO_CAIDO = {"hasta": 0}
+
+
+def url_oido(cfg):
+    if cfg.get("oido_url"):
+        return cfg["oido_url"].rstrip("/")
+    if cfg.get("local_url"):
+        return f"http://{urllib.parse.urlparse(cfg['local_url']).hostname}:8071"
+    return ""
+
+
+def oir_pc(url, wav):
+    if time.time() < OIDO_CAIDO["hasta"]:
+        raise RuntimeError("la PC no respondió hace poco")
+    host = urllib.parse.urlparse(url)
+    try:
+        socket.create_connection((host.hostname, host.port or 80), timeout=2).close()
+    except OSError:
+        OIDO_CAIDO["hasta"] = time.time() + 30
+        raise RuntimeError("la PC no está prendida")
+    req = urllib.request.Request(f"{url}/voz/transcribir", data=wav, headers={"Content-Type": "audio/wav"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r).get("texto", "")
+
+
+NADA = "(nada)"   # lo que contesta Gemini si en la grabación no se oye ninguna palabra
+
+
+def oir_gemini(cfg, wav, modelo, espera):
+    import base64
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+    cuerpo = {"contents": [{"role": "user", "parts": [
+        {"text": "Transcribí textual lo que se dice en esta grabación (español rioplatense). Respondé solo con el "
+                 f"texto, sin comillas ni comentarios. Si no se oye ninguna palabra, respondé exactamente: {NADA}"},
+        {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav).decode()}}]}],
+        # sin pensar: con eso tardaba de 20 a 45 s en vez de 2-3 s
+        "generationConfig": {"maxOutputTokens": 200, "thinkingConfig": {"thinkingLevel": "minimal"}}}
+    d = pedir_post(url, cuerpo, {"x-goog-api-key": cfg["gemini_key"]}, espera)
+    texto = "".join(p.get("text", "") for p in d.get("candidates", [{}])[0].get("content", {}).get("parts", [])).strip()
+    return "" if texto.lower() == NADA else texto
+
+
+def oir(wav):
+    cfg = cargar_amigo()
+    errores = []
+    orden = []
+    if url_oido(cfg):
+        orden.append(("pc", lambda: oir_pc(url_oido(cfg), wav)))
+    if cfg.get("gemini_key"):
+        # El más rápido primero (2-3 s en las pruebas del 3/11); el de respaldo es más lento pero casi siempre está
+        rapido = cfg.get("gemini_oido_modelo", "gemini-3.5-flash")
+        orden.append((rapido, lambda: oir_gemini(cfg, wav, rapido, 12)))
+        orden.append(("gemini-flash-lite-latest", lambda: oir_gemini(cfg, wav, "gemini-flash-lite-latest", 20)))
+    for nombre, usar in orden:
+        try:
+            return usar().strip().strip('"'), nombre
+        except Exception as e:
+            errores.append(f"{nombre}: {e}")
+            anotar(f"amigo: no pude pasar la voz a texto con {nombre}: {e}")
+    raise RuntimeError("No tengo oído disponible (" + "; ".join(errores) + ")" if errores else
+                       "Falta configurar el oído en amigo.json")
 
 
 def guardar_charla(pregunta, respuesta, cerebro, modelo, acciones):
-    """Cada intercambio queda guardado: es el material para entrenar el modelo propio de Rickuel. Devuelve su id."""
+    """Cada intercambio queda guardado: es el material para entrenar el modelo propio del amigo. Devuelve su id."""
     ident = uuid.uuid4().hex[:12]
     with LOCK_CHARLAS, open(RUTA_CHARLAS, "a", encoding="utf-8") as f:
         f.write(json.dumps({"id": ident, "fecha": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1054,7 +1589,7 @@ def guardar_charla(pregunta, respuesta, cerebro, modelo, acciones):
 
 
 # ---- Calificaciones: 👍/👎 de Nahuel a cada respuesta, para quedarse con las buenas al entrenar ----
-RUTA_CALIF = os.path.join(BASE, "calificaciones-demo.json" if DEMO else "calificaciones.json")
+RUTA_CALIF = os.path.join(BASE, "amigo-calificaciones-demo.json" if DEMO else "amigo-calificaciones.json")
 LOCK_CALIF = threading.Lock()
 ID_CHARLA = re.compile(r"[0-9a-f]{12}")
 
@@ -1116,15 +1651,14 @@ def armar_entrenamiento():
     return "\n".join(filas) + ("\n" if filas else "")
 
 
-# ---- Rickuel habla donde estés ----
-# Rickuel se puede abrir desde varias pantallas: el panel, la PC (pc/rickuel_pc.py) o el celular. Cada una consulta
-# /api/rickuel/avisos cada pocos segundos (así se sabe cuáles están abiertas) y avisa cuando la tocás
-# (/api/rickuel/presencia). Lo que Rickuel diga sin que le pregunten (/api/rickuel/aviso) va a una sola pantalla:
-# la que usaste hace menos de 20 minutos, o si no el panel. "observa" es el interruptor para que comente lo que
-# hacés (lo va a leer el vigía de la cámara en la PC).
+# ---- El amigo habla donde estés ----
+# El amigo se puede abrir desde varias pantallas: el panel, la PC (pc/amigo_pc.py) o el celular. Cada una consulta
+# /api/amigo/avisos cada pocos segundos (así se sabe cuáles están abiertas) y avisa cuando la tocás
+# (/api/amigo/presencia). Lo que el amigo diga sin que le pregunten (/api/amigo/aviso) va a una sola pantalla:
+# la que usaste hace menos de 20 minutos, o si no el panel.
 
-RUTA_AJUSTES_RICKUEL = os.path.join(BASE, "ajustes-rickuel-demo.json" if DEMO else "ajustes-rickuel.json")
-AJUSTES_RICKUEL_BASE = {"observa": True, "salida": "auto"}   # salida: auto, pc, panel o celu
+RUTA_AJUSTES_AMIGO = os.path.join(BASE, "amigo-ajustes-demo.json" if DEMO else "amigo-ajustes.json")
+AJUSTES_AMIGO_BASE = {"salida": "auto"}   # salida: auto, pc, panel o celu
 PANTALLAS = ("panel", "pc", "celu")
 CONECTADA_SEG = 15        # una pantalla que no consultó en este rato se da por cerrada
 RECIENTE_SEG = 20 * 60    # "estás ahí" si la tocaste hace menos de esto
@@ -1133,28 +1667,24 @@ LOCK_PRESENCIA = threading.Lock()
 VISTA = {}     # pantalla -> última consulta
 TOCADA = {}    # pantalla -> último toque o mensaje
 AVISOS = []    # {"id", "texto", "destino", "hora"}
-CHARLA = []    # lo último que Nahuel le dijo a Rickuel y qué le contestó: el vigía lo usa para seguir la conversación
-CHARLA_VENCE_SEG = 30 * 60
 
 
-def leer_ajustes_rickuel():
-    ajustes = dict(AJUSTES_RICKUEL_BASE)
+def leer_ajustes_amigo():
+    ajustes = dict(AJUSTES_AMIGO_BASE)
     try:
-        with open(RUTA_AJUSTES_RICKUEL, encoding="utf-8") as f:
-            ajustes.update({k: v for k, v in json.load(f).items() if k in AJUSTES_RICKUEL_BASE})
+        with open(RUTA_AJUSTES_AMIGO, encoding="utf-8") as f:
+            ajustes.update({k: v for k, v in json.load(f).items() if k in AJUSTES_AMIGO_BASE})
     except (OSError, ValueError):
         pass
     return ajustes
 
 
-def guardar_ajustes_rickuel(nuevos):
+def guardar_ajustes_amigo(nuevos):
     with LOCK_PRESENCIA:
-        ajustes = leer_ajustes_rickuel()
-        if "observa" in nuevos:
-            ajustes["observa"] = bool(nuevos["observa"])
+        ajustes = leer_ajustes_amigo()
         if nuevos.get("salida") in ("auto",) + PANTALLAS:
             ajustes["salida"] = nuevos["salida"]
-        with open(RUTA_AJUSTES_RICKUEL, "w", encoding="utf-8") as f:
+        with open(RUTA_AJUSTES_AMIGO, "w", encoding="utf-8") as f:
             json.dump(ajustes, f, ensure_ascii=False, indent=2)
         return ajustes
 
@@ -1163,11 +1693,17 @@ def pantalla_valida(nombre):
     return nombre if nombre in PANTALLAS else "panel"
 
 
+def pantallas_conectadas(ahora):
+    """Las que consultaron hace poco o tienen el WebSocket abierto."""
+    por_ws = CANAL.pantallas()
+    return [p for p in PANTALLAS if p in por_ws or ahora - VISTA.get(p, 0) < CONECTADA_SEG]
+
+
 def donde_hablar(ahora=None):
-    """A qué pantalla va lo que Rickuel dice por su cuenta."""
+    """A qué pantalla va lo que el amigo dice por su cuenta."""
     ahora = ahora or time.time()
-    conectadas = [p for p in PANTALLAS if ahora - VISTA.get(p, 0) < CONECTADA_SEG]
-    salida = leer_ajustes_rickuel()["salida"]
+    conectadas = pantallas_conectadas(ahora)
+    salida = leer_ajustes_amigo()["salida"]
     if salida in conectadas:
         return salida
     recientes = [p for p in conectadas if ahora - TOCADA.get(p, 0) < RECIENTE_SEG]
@@ -1178,18 +1714,11 @@ def donde_hablar(ahora=None):
     return "panel"
 
 
-def anotar_charla(pregunta, respuesta):
-    with LOCK_PRESENCIA:
-        CHARLA.append({"hora": time.time(), "nahuel": str(pregunta)[:300], "rickuel": str(respuesta)[:300]})
-        del CHARLA[:-6]
-
-
-def estado_rickuel():
+def estado_amigo():
     ahora = time.time()
     with LOCK_PRESENCIA:
-        return {**leer_ajustes_rickuel(), "habla_en": donde_hablar(ahora),
-                "charla": [c for c in CHARLA if ahora - c["hora"] < CHARLA_VENCE_SEG],
-                "conectadas": [p for p in PANTALLAS if ahora - VISTA.get(p, 0) < CONECTADA_SEG],
+        return {**leer_ajustes_amigo(), "habla_en": donde_hablar(ahora),
+                "conectadas": pantallas_conectadas(ahora),
                 "pendientes": {p: sum(a["destino"] == p for a in AVISOS) for p in PANTALLAS}}
 
 
@@ -1202,7 +1731,13 @@ def nuevo_aviso(texto):
         AVISOS[:] = [a for a in AVISOS if ahora - a["hora"] < AVISO_VENCE_SEG]
         aviso = {"id": uuid.uuid4().hex[:12], "texto": texto, "destino": donde_hablar(ahora), "hora": ahora}
         AVISOS.append(aviso)
-        return aviso
+    # Si esa pantalla tiene el WebSocket abierto le llega ya; si no, queda en la lista hasta que la venga a buscar
+    if CANAL.mandar_a(aviso["destino"], "aviso", solo_rol="amigo", id=aviso["id"], texto=aviso["texto"]):
+        with LOCK_PRESENCIA:
+            AVISOS[:] = [a for a in AVISOS if a["id"] != aviso["id"]]
+    else:   # la cara no está abierta: el inicio del panel la abre y, al conectarse, se lleva el aviso
+        CANAL.mandar_a(aviso["destino"], "hay_aviso", solo_rol="inicio")
+    return aviso
 
 
 def avisos_para(pantalla):
@@ -1220,6 +1755,33 @@ def tocar(pantalla):
         TOCADA[pantalla] = VISTA[pantalla] = time.time()
 
 
+# ---- El amigo mira lo que hacés en la PC ----
+# pc/ojo_pc.py avisa qué tipo de cosa tenés en primer plano (solo una categoría y el nombre de la app, nunca el
+# título de la ventana ni lo que escribís) y si estás quieto. Todas las pantallas abiertas del amigo lo consultan
+# en /api/amigo/pc y reaccionan con cara y ruidito.
+CATEGORIAS_PC = ("programando", "navegando", "video", "musica", "juego", "charla", "oficina", "inactivo", "vuelve",
+                 "descanso")
+EVENTO_PC = {}   # {"id", "categoria", "app", "hora"}
+
+
+def nuevo_evento_pc(datos):
+    categoria = str(datos.get("categoria", ""))
+    if categoria not in CATEGORIAS_PC:
+        raise ValueError("categoría desconocida")
+    evento = {"id": uuid.uuid4().hex[:12], "categoria": categoria, "app": str(datos.get("app", ""))[:40],
+              "hora": time.time()}
+    with LOCK_PRESENCIA:
+        EVENTO_PC.clear()
+        EVENTO_PC.update(evento)
+    CANAL.avisar("pc", **evento, hace=0)
+    return evento
+
+
+def evento_pc():
+    with LOCK_PRESENCIA:
+        return {**EVENTO_PC, "hace": round(time.time() - EVENTO_PC["hora"])} if EVENTO_PC else {}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, datos, codigo=200):
         cuerpo = json.dumps(datos).encode()
@@ -1230,6 +1792,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(cuerpo)
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/ws":
+            return self._websocket()
         if self.path == "/api/luces":
             return self._json([l.estado() for l in LUCES.values()])
         if self.path == "/api/grupos":
@@ -1238,6 +1802,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({sala: e["efecto"] for sala, e in CORRIENDO.items()})
         if self.path == "/api/salas":   # solo qué luces tiene cada grupo, sin preguntarle nada a las luces
             return self._json([{"id": i, "nombre": g.nombre, "luces": g.ids} for i, g in GRUPOS.items()])
+        if self.path == "/api/escenas":
+            return self._json(leer_escenas())
         if self.path == "/api/viaje":
             return self._json(VIAJE.obtener())
         if self.path == "/api/clima":
@@ -1248,29 +1814,66 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(leer_memoria())
         if self.path == "/api/calificaciones":
             return self._json(resumen_calificaciones())
-        if self.path.startswith("/api/rickuel"):
+        if self.path.startswith("/api/amigo"):
             ruta, _, consulta = self.path.partition("?")
             pantalla = pantalla_valida(urllib.parse.parse_qs(consulta).get("pantalla", [""])[0])
-            if ruta == "/api/rickuel/avisos":   # la pantalla de Rickuel se lleva lo que le toca decir
+            if ruta == "/api/amigo/avisos":   # la pantalla del amigo se lleva lo que le toca decir
                 return self._json(avisos_para(pantalla))
-            if ruta == "/api/rickuel":          # el inicio del panel también cuenta como pantalla abierta
+            if ruta == "/api/amigo/pc":       # lo último que pasó en la PC
+                return self._json(evento_pc())
+            if ruta == "/api/amigo":          # el inicio del panel también cuenta como pantalla abierta
                 if consulta:
                     with LOCK_PRESENCIA:
                         VISTA[pantalla] = time.time()
-                return self._json(estado_rickuel())
+                return self._json(estado_amigo())
         if self.path == "/api/entrenamiento":   # se baja desde el navegador, para llevarlo a Colab
             cuerpo = armar_entrenamiento().encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="entrenamiento-rickuel.jsonl"')
+            self.send_header("Content-Disposition", 'attachment; filename="entrenamiento-amigo.jsonl"')
             self.send_header("Content-Length", str(len(cuerpo)))
             self.end_headers()
             return self.wfile.write(cuerpo)
-        if self.path == "/salud":   # así la página de Rickuel sabe que está dentro del panel
+        if self.path == "/salud":   # así la página del amigo sabe que está dentro del panel
             calentar_local()        # y de paso se va cargando el modelo mientras Nahuel escribe
-            cfg = cargar_rickuel()
-            return self._json({"panel": True, "tieneCerebro": bool(cerebros_disponibles(cfg)), "tieneVoz": bool(cfg.get("voz_url"))})
+            cfg = cargar_amigo()
+            return self._json({"panel": True, "tieneCerebro": bool(cerebros_disponibles(cfg)), "tieneVoz": bool(cfg.get("voz_url")),
+                               "nombre": str(cfg.get("nombre") or NOMBRE_AMIGO)[:30]})
         self._estatico()
+
+    def _websocket(self):
+        """/ws?pantalla=panel&rol=amigo — la conexión queda abierta y por acá van los avisos en vivo y el cerebro en
+        streaming. Mensajes que entiende: {"tipo": "pensar", "id", "sistema", "mensajes"} y {"tipo": "toque"}."""
+        consulta = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        rol = consulta.get("rol", ["inicio"])[0]
+        if rol not in ("inicio", "amigo", "botonera"):
+            rol = "inicio"
+        pantalla = "botonera" if rol == "botonera" else pantalla_valida(consulta.get("pantalla", [""])[0])
+        conexion = tiempo_real.aceptar(self, CANAL, pantalla, rol)
+        if conexion is None:
+            return
+        anotar(f"tiempo real: se conectó {rol} ({pantalla})")
+        try:
+            if rol == "amigo":   # lo que quedó esperando mientras estaba cerrada
+                for a in avisos_para(pantalla):
+                    conexion.mandar("aviso", **a)
+            for mensaje in conexion.mensajes():
+                self._mensaje_ws(conexion, mensaje)
+        finally:
+            CANAL.sacar(conexion)
+            conexion.cerrar()
+            if pantalla in PANTALLAS:   # cuenta como vista recién, igual que si hubiera consultado
+                with LOCK_PRESENCIA:
+                    VISTA[pantalla] = time.time()
+            anotar(f"tiempo real: se fue {rol} ({pantalla})")
+
+    def _mensaje_ws(self, conexion, mensaje):
+        tipo = mensaje.get("tipo")
+        if tipo == "toque" and conexion.pantalla in PANTALLAS:
+            tocar(conexion.pantalla)
+        elif tipo == "pensar":
+            # en otro hilo: mientras piensa, esta conexión sigue atendiendo pings y otros mensajes
+            threading.Thread(target=pensar_por_ws, args=(conexion, mensaje), daemon=True).start()
 
     def _estatico(self):
         """Sirve los archivos de web/ (solo de esa carpeta)."""
@@ -1290,6 +1893,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(cuerpo)
 
     def do_POST(self):
+        if self.path == "/api/voz":   # la botonera manda un WAV con lo que le dijiste; devuelve {"texto": ...}
+            try:
+                wav = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if len(wav) < 1000 or wav[:4] != b"RIFF":
+                    return self._json({"error": {"message": "eso no es una grabación"}}, 400)
+                texto, oido = oir(wav)
+                return self._json({"texto": texto, "oido": oido})
+            except Exception as e:
+                return self._json({"error": {"message": str(e)}}, 500)
         try:
             largo = int(self.headers.get("Content-Length", 0))
             cuerpo = json.loads(self.rfile.read(largo) or b"{}")
@@ -1306,13 +1918,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(resumen_calificaciones())
             except ValueError as e:
                 return self._json({"error": str(e)}, 400)
-        if self.path == "/api/rickuel":   # {"observa": true, "salida": "auto"}
-            guardar_ajustes_rickuel(cuerpo)
-            return self._json(estado_rickuel())
-        if self.path == "/api/rickuel/presencia":   # {"pantalla": "pc"}: la tocaste recién
+        if self.path == "/api/amigo":   # {"salida": "auto"}
+            guardar_ajustes_amigo(cuerpo)
+            return self._json(estado_amigo())
+        if self.path == "/api/amigo/presencia":   # {"pantalla": "pc"}: la tocaste recién
             tocar(pantalla_valida(cuerpo.get("pantalla")))
             return self._json({"ok": True})
-        if self.path == "/api/rickuel/aviso":   # {"texto": "[feliz] ..."}: Rickuel habla sin que le pregunten
+        if self.path == "/api/amigo/pc":   # {"categoria": "video", "app": "YouTube"}: lo manda pc/ojo_pc.py
+            try:
+                return self._json(nuevo_evento_pc(cuerpo))
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+        if self.path == "/api/amigo/aviso":   # {"texto": "[feliz] ..."}: el amigo habla sin que le pregunten
             try:
                 return self._json(nuevo_aviso(cuerpo.get("texto", "")))
             except ValueError as e:
@@ -1320,10 +1937,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/memoria/borrar":
             borrar_recuerdo(cuerpo.get("id"))
             return self._json(leer_memoria())
-        if self.path == "/hablar":   # la voz de Rick vive en la PC (pc/voz_pc.py); acá solo se le pasa el texto
-            url = cargar_rickuel().get("voz_url")
+        if self.path == "/hablar":   # la voz del amigo vive en la PC (pc/voz_pc.py); acá solo se le pasa el texto
+            url = cargar_amigo().get("voz_url")
             if not url:
-                return self._json({"error": {"message": "Falta voz_url en rickuel.json"}}, 404)
+                return self._json({"error": {"message": "Falta voz_url en amigo.json"}}, 404)
             try:
                 # con la PC apagada, en 2 segundos ya se sabe: así la pantalla cae enseguida a la voz del navegador
                 destino = urllib.parse.urlsplit(url)
@@ -1342,8 +1959,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/cerebro":
             try:
                 texto, acciones, cerebro, crudo, charla = pensar(cuerpo["sistema"], cuerpo["mensajes"])
-                pregunta = (cuerpo["mensajes"] or [{}])[-1].get("content", "")
-                anotar_charla(pregunta, texto)
                 return self._json({"texto": texto, "acciones": acciones, "cerebro": cerebro, "crudo": crudo, "charla": charla})
             except Exception as e:   # la cara muestra el error en vez de quedarse colgada
                 return self._json({"error": {"message": str(e)}}, 500)
@@ -1351,6 +1966,26 @@ class Handler(BaseHTTPRequestHandler):
             modo = self.path.rsplit("/", 1)[1]
             threading.Thread(target=probar, args=(modo, leer_ajustes()[modo]["luces"]), daemon=True).start()
             return self._json({"ok": True})
+        if self.path == "/api/dormir":   # {"empezar": true} usa las luces y minutos de los ajustes; {"empezar": false} lo corta
+            if cuerpo.get("empezar"):
+                d = leer_ajustes()["dormir"]
+                if not empezar_dormir(d["luces"], d["minutos"]):
+                    return self._json({"error": "No hay ninguna de esas luces prendida"}, 400)
+            else:
+                cancelar_dormir()
+            return self._json({**leer_ajustes(), "estado": ESTADO})
+        if self.path == "/api/escenas":   # {"nombre", "luces": [ids]}: guarda cómo están ahora
+            try:
+                return self._json(guardar_escena(cuerpo.get("nombre", ""), cuerpo.get("luces") or []))
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+        if self.path == "/api/escenas/borrar":
+            return self._json(borrar_escena(cuerpo.get("id")))
+        if self.path == "/api/escenas/aplicar":
+            escena = next((e for e in leer_escenas() if e["id"] == cuerpo.get("id")), None)
+            if escena is None:
+                return self._json({"error": "escena desconocida"}, 404)
+            return self._json({"ok": True, "fallas": aplicar_escena(escena)})
         if self.path == "/api/efecto":   # {"sala": "living", "efecto": "fiesta"}; efecto vacío lo apaga
             sala = sin_tildes(str(cuerpo.get("sala", "")))
             if sala not in GRUPOS:
@@ -1370,8 +2005,11 @@ class Handler(BaseHTTPRequestHandler):
             parar_efectos(grupo.ids)
             try:
                 grupo.aplicar(cuerpo)
+            except SinConexion:
+                pass   # como con una luz sola: la botonera toma un error como que se cayó el panel
             except Exception as e:
                 return self._json({"error": str(e)}, 400)
+            avisar_luces(grupo.ids)
             return self._json(grupo.estado())
         if not self.path.startswith("/api/luces/"):
             return self.send_error(404)
@@ -1381,12 +2019,29 @@ class Handler(BaseHTTPRequestHandler):
         parar_efectos([luz.id])
         try:
             luz.aplicar(cuerpo)
+        except SinConexion:
+            pass   # el estado de abajo ya dice que está sin conexión
         except Exception as e:
             return self._json({"error": str(e)}, 400)
+        avisar_luces([luz.id])
         self._json(luz.estado())
 
     def log_message(self, *args):
         pass
+
+
+def pensar_por_ws(conexion, mensaje):
+    """Igual que /cerebro, pero manda la respuesta de a pedacitos: "trozo" (varios), "reinicio" (si un cerebro se
+    cayó a mitad de camino y empieza otro: hay que borrar lo mostrado) y al final "respuesta" o "error"."""
+    ident = mensaje.get("id")
+    try:
+        texto, acciones, cerebro, crudo, charla = pensar(
+            str(mensaje.get("sistema", "")), list(mensaje.get("mensajes") or []),
+            al_trozo=lambda t: conexion.mandar("trozo", id=ident, texto=t),
+            al_reiniciar=lambda: conexion.mandar("reinicio", id=ident))
+        conexion.mandar("respuesta", id=ident, texto=texto, acciones=acciones, cerebro=cerebro, crudo=crudo, charla=charla)
+    except Exception as e:
+        conexion.mandar("error", id=ident, mensaje=str(e))
 
 
 class Servidor(ThreadingHTTPServer):
@@ -1401,6 +2056,9 @@ if __name__ == "__main__":
         servidor = Servidor(("0.0.0.0", PUERTO), Handler)
     except OSError:
         sys.exit(f"El puerto {PUERTO} ya está en uso: cerrá el otro servidor del panel antes de abrir este.")
+    if not DEMO:
+        for luz in LUCES.values():
+            threading.Thread(target=luz.vigilar, daemon=True).start()
     threading.Thread(target=bucle_automatico, daemon=True).start()
     print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"Panel de luces en http://localhost:{PUERTO}" + (" (modo demo)" if DEMO else ""), flush=True)
     servidor.serve_forever()
