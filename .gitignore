@@ -8,6 +8,7 @@ __pycache__/
 lugares.json
 grupos.json
 ajustes*.json
+escenas*.json
 amigo*.json
 amigo*.jsonl
 charlas*.jsonl
