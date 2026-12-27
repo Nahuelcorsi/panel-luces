@@ -110,6 +110,42 @@
   .chip.sel { color: var(--texto); }
   .chip.sel i { background: var(--ambar); box-shadow: 0 0 6px var(--ambar); }
 
+  /* Escenas propias: las que se guardan con «guardar así» */
+  .propias { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+  .propias::-webkit-scrollbar { display: none; }
+  .propia { flex: none; min-height: 40px; padding: 0 14px; border-radius: 7px; background: var(--tecla); font-size: 14px; display: flex;
+            align-items: center; gap: 8px; white-space: nowrap; box-shadow: inset 0 -3px 0 rgba(0,0,0,.3); }
+  .propia:active, .propia.tocada { background: var(--tecla-on); }
+  .propia .colores { display: flex; gap: 3px; }
+  .propia .colores i { width: 5px; height: 14px; border-radius: 2px; background: var(--c, var(--tenue)); }
+  .propia.nueva { background: none; color: var(--suave); box-shadow: inset 0 0 0 1px var(--tecla-on); }
+  .fila-escena { display: flex; align-items: center; gap: 8px; }
+  .fila-escena + .fila-escena { margin-top: 10px; }
+  .fila-escena .nombre-escena { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fila-escena button { min-height: 44px; padding: 0 12px; border-radius: 7px; background: var(--tecla); font-size: 13px; }
+  .fila-escena button.seguro { background: #6b2a24; }
+  .campo { width: 100%; height: 54px; border: 0; border-radius: 7px; background: var(--hueco); color: var(--texto); font: 400 20px/1 var(--sans);
+           padding: 0 14px; user-select: text; -webkit-user-select: text; }
+  .campo:focus-visible { outline: 2px solid var(--perilla); }
+  .resultado { min-height: 20px; color: var(--suave); font-size: 14px; }
+  .resultado.mal { color: #ff9d8a; }
+
+  /* Lo que puede hacer fallar la alarma de mañana */
+  .avisos-alarma { width: 100%; margin-top: 8px; padding: 10px 12px; border-radius: 7px; background: #3b2a14; color: #ffd8a6; font-size: 14px; }
+  @media (orientation: portrait) { #inicio:has(.avisos-alarma:not(.oculta)) .canal .fader { min-height: 70px; }
+    #inicio:has(.avisos-alarma:not(.oculta)) #grilla-luces { min-height: 200px; } }
+  #noche .avisos-alarma { width: auto; max-width: 440px; margin: 28px 20px 0; background: none; color: rgba(255, 190, 110, .55); text-align: center; }
+
+  /* Sonando */
+  #alarma { position: fixed; inset: 0; z-index: 20; background: #1d1206; display: flex; flex-direction: column; align-items: center;
+            justify-content: center; gap: 14px; padding: 24px; text-align: center; }
+  #alarma .hora { font: 300 96px/1 var(--mono); letter-spacing: -.06em; color: var(--ambar); }
+  #alarma .por-que { color: #ffd8a6; font-size: 16px; max-width: 420px; min-height: 22px; }
+  #alarma button { width: 100%; max-width: 420px; height: 88px; border-radius: var(--r); text-align: center; background: var(--ambar); color: #1d1206;
+                   font: 500 20px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  #alarma .posponer { height: 60px; background: var(--tecla); color: var(--texto); font-size: 14px; }
+  @media (orientation: landscape) { #alarma { gap: 10px; } #alarma .hora { font-size: 64px; } #alarma button { height: 64px; } #alarma .posponer { height: 48px; } }
+
   /* Fila de teclas de abajo: despertador, modo trabajo, noche y voz */
   .teclas { grid-area: teclas; display: grid; grid-template-columns: 1fr 1fr .7fr .7fr; gap: 8px; }
   .mosaico { position: relative; background: var(--canal); border-radius: var(--r); padding: 10px 12px; min-height: 74px; display: flex;
@@ -146,6 +182,11 @@
     #m-amigo { min-height: 40px; }
     #grilla-luces { min-height: 0; }
     .canal .fader { min-height: 60px; }
+    .propia { min-height: 34px; }
+    #inicio .avisos-alarma { margin-top: 4px; padding: 6px 10px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .reloj:has(.avisos-alarma:not(.oculta)) .hora { font-size: 32px; }
+    #inicio:has(.avisos-alarma:not(.oculta)) .mosaico { min-height: 54px; }
+    #inicio:has(.avisos-alarma:not(.oculta)) :is(#m-amigo, #m-dormir) { min-height: 36px; }
   }
   @media (orientation: portrait) and (max-height: 680px) { .reloj .hora { font-size: 48px; } #grilla-luces { min-height: 240px; } }
 
@@ -242,7 +283,11 @@
   /* El Licenciado Capsulito: su página (web/amigo/) dentro de un marco */
   .luz.amigo { padding: 0; }
   .luz.amigo > iframe { max-width: none; width: 100%; height: 100%; border: 0; background: transparent; }
-  #m-amigo { grid-column: 1 / -1; min-height: 52px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 12px; }
+  #m-dormir { grid-column: span 2; min-height: 52px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }
+  #m-dormir .m-titulo { padding: 0; }
+  #m-dormir .m-sub { margin-left: auto; }
+  #m-dormir.activa .m-sub { color: var(--ambar); }
+  #m-amigo { grid-column: span 2; min-height: 52px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 12px; }
   #m-amigo .ojitos { display: flex; gap: 6px; }
   #m-amigo .ojitos i { width: 9px; height: 14px; border-radius: 5px; background: var(--texto); }
   #m-amigo .m-titulo { font: 700 15px/1 var(--sans); text-transform: none; letter-spacing: 0; color: var(--texto); padding: 0; }
@@ -283,6 +328,105 @@
   #noche .salida { margin-top: 32px; font: 400 14px/1 var(--mono); color: rgba(255, 255, 255, .2); }
   #noche .pista { position: absolute; bottom: calc(24px + env(safe-area-inset-bottom)); font-size: 12px; color: rgba(255, 255, 255, .12); }
 
+  /* ---------- PC: una tarjeta por sala, del color de su luz. Arrastrar de costado cambia el brillo (la barra de abajo)
+     y un clic la abre al costado; las tarjetas se achican para dejarle lugar. El alto deja afuera al celu acostado. ---------- */
+  @media (min-width: 900px) and (min-height: 520px) {
+    :root { --ancho: min(1320px, 100vw - 56px); --alto: min(820px, 100vh - 48px); --panel: clamp(340px, 32vw, 400px);
+            --izq: calc((100vw - var(--ancho)) / 2); --arriba: calc((100vh - var(--alto)) / 2); --tinta: #17191c; }
+    #inicio, #inicio.oculta { display: grid !important; inset: auto; left: var(--izq); top: var(--arriba); width: var(--ancho); height: var(--alto);
+              padding: 0; gap: 18px; overflow: visible; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto;
+              grid-template-areas: "cab" "mesa" "esc" "teclas"; }
+    body:has(#detalle:not(.oculta)) #inicio { width: calc(var(--ancho) - var(--panel) - 24px); }
+
+    .tira { font-size: 14px; }
+    .reloj .hora, .reloj:has(.avisos-alarma:not(.oculta)) .hora { font-size: 68px; }
+    #p-luces { font-size: 14px; }
+    #inicio .avisos-alarma { font-size: 14px; padding: 9px 14px; margin-top: 6px; white-space: normal; }
+
+    #grilla-luces { display: grid; grid-auto-flow: row dense; grid-auto-columns: auto; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+                    grid-auto-rows: minmax(0, 1fr); gap: 14px; min-height: 0; }
+    #grilla-luces.con-sala { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+    #grilla-luces.con-sala > .m-sala:first-child { grid-row: span var(--chicas, 1); }
+    .canal { --suave-carta: color-mix(in srgb, var(--color, #ffb347) 66%, #fff); border-radius: 18px; padding: 16px 20px 26px; overflow: hidden; gap: 0;
+             display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; }
+    .canal.on { background: var(--carta, var(--suave-carta)); color: var(--tinta); }
+    .canal .abrir { grid-area: 1 / 1; justify-content: flex-start; min-height: 32px; font-size: 19px; z-index: 1; }
+    .canal .abrir::after { display: none; }
+    .canal .lectura, .canal.on .lectura { grid-area: 3 / 1; align-self: end; text-align: left; font-size: 24px; z-index: 1; pointer-events: none; color: inherit; min-height: 24px; }
+    .canal:not(.on) .lectura { color: var(--suave); font-size: 16px; }
+    .canal .puntos { grid-area: 3 / 2; align-self: end; gap: 6px; height: auto; margin: 0 0 4px; z-index: 1; pointer-events: none; }
+    .canal .puntos:empty { display: none; }
+    .canal .puntos i { width: 12px; height: 12px; border-radius: 50%; background: rgba(0,0,0,.22); }
+    .canal .puntos i.on { box-shadow: 0 0 0 2px var(--tinta); }
+    .canal .fader { position: absolute; inset: 0; min-height: 0; border-radius: 0; background: none; cursor: pointer; }
+    .canal.arrastrando .fader { cursor: ew-resize; }
+    .canal .fader::after, .canal .gran-pct { display: none; }
+    .canal .fader::before { left: 0; right: 0; top: auto; bottom: 0; width: auto; height: 10px; margin: 0; background: rgba(0,0,0,.2); }
+    .canal .relleno, .canal.on .relleno { z-index: 1; right: auto; width: var(--p, 0%); height: 10px; background: var(--tinta); opacity: .8; transition: width .25s; }
+    .canal:not(.on) .relleno { opacity: 0; }
+    .canal.arrastrando .relleno { transition: none; }
+    .canal .m-power { grid-area: 1 / 2; justify-self: end; z-index: 2; width: 54px; height: 32px; border-radius: 16px; background: var(--tecla-on); box-shadow: none; place-items: center start; padding: 0 4px; }
+    .canal .m-power:active { transform: none; box-shadow: none; }
+    .canal .m-power span, .canal.on .m-power span { width: 24px; height: 24px; border-radius: 50%; background: var(--suave); box-shadow: none; transition: transform .18s; }
+    .canal.on .m-power { background: var(--tinta); }
+    .canal.on .m-power span { background: var(--perilla); transform: translateX(22px); }
+    #grilla-luces > .m-sala { padding: 24px 26px 34px; }
+    #grilla-luces > .m-sala .abrir { font-size: 30px; }
+    #grilla-luces > .m-sala.on .lectura { font-size: clamp(44px, 9vh, 76px); min-height: 0; font-family: var(--sans); letter-spacing: -.03em; }
+    #grilla-luces > .m-sala .puntos i { width: 18px; height: 18px; }
+    #grilla-luces > .m-sala :is(.fader::before, .relleno) { height: 14px; }
+    .canal { container-type: size; }
+    @container (max-height: 60px) {   /* tarjeta bajita: el porcentaje va al lado del interruptor */
+      .canal .lectura, .canal.on .lectura, .canal:not(.on) .lectura { grid-area: 1 / 1; align-self: center; justify-self: end; margin-right: 14px; font-size: 18px; min-height: 0; }
+    }
+    @container (max-height: 60px) and (max-width: 205px) { .canal .lectura { display: none; } }   /* sin lugar: queda la barra */
+    .canal.elegido { outline: 2px solid var(--perilla); outline-offset: 3px; }
+
+    .bloque-escenas { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+    .escenas { background: none; padding: 0; gap: 8px; }
+    .escena { flex: none; min-height: 42px; padding: 0 16px; border-radius: 21px; background: var(--canal); color: var(--texto);
+              font: 500 14px/1 var(--sans); letter-spacing: 0; text-transform: none; }
+    .propias { flex-wrap: wrap; overflow: visible; }
+    .propia { min-height: 42px; border-radius: 21px; box-shadow: none; }
+    .propia.nueva { box-shadow: inset 0 0 0 1px var(--tecla-on); }
+    .selector { display: flex; margin-left: auto; }
+    .teclas { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    body:has(#detalle:not(.oculta)) .teclas { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    body:has(#detalle:not(.oculta)) .selector { display: none; }
+    .mosaico, #inicio:has(.avisos-alarma:not(.oculta)) .mosaico, #inicio:has(.avisos-alarma:not(.oculta)) :is(#m-amigo, #m-dormir) { min-height: 72px; padding: 10px 14px; border-radius: 14px; }
+    .mosaico .m-grande { font-size: 26px; }
+    #m-despertador .m-sub { display: none; }
+    #m-amigo, #m-dormir { grid-column: auto; }
+    #m-dormir { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 6px; }
+    #m-dormir .m-titulo { padding: 5px 0 0; }
+    #m-dormir .m-sub { margin: 0; font-size: 14px; color: var(--texto); }
+
+    #detalle { inset: auto; left: calc(var(--izq) + var(--ancho) - var(--panel)); top: var(--arriba); width: var(--panel); height: var(--alto);
+               background: #1f2225; border-radius: 18px; overflow: hidden; }
+    .luz { padding: 74px 18px 22px; gap: 14px; scrollbar-width: thin; scrollbar-color: var(--tenue) transparent; }
+    .luz .nombre { font-size: 26px; }
+    .luz .grande { font-size: 72px; }
+    .miembros .grilla { grid-auto-flow: row; }
+    .miembros .canal { min-height: 96px; padding: 12px 14px 20px; }
+    #sin-servidor { left: 50%; right: auto; transform: translateX(-50%); }
+  }
+  @media (min-width: 900px) and (min-height: 520px) and (max-height: 639px) {
+    #inicio, #inicio.oculta { gap: 12px; }
+    .reloj .hora, .reloj:has(.avisos-alarma:not(.oculta)) .hora { font-size: 44px; }
+    .canal { padding: 6px 14px 12px; }
+    #grilla-luces > .m-sala { padding: 14px 18px 26px; }
+    #inicio .selector { display: none; }
+    .mosaico, #inicio:has(.avisos-alarma:not(.oculta)) .mosaico { min-height: 58px; padding: 6px 12px; }
+    body:has(#detalle:not(.oculta)) .bloque-escenas .propias { display: none; }
+  }
+  @media (hover: hover) {
+    .escena:hover { color: var(--texto); background: var(--tecla); }
+    .canal:hover { filter: brightness(1.05); }
+    .propia:hover, .chip:hover, .combo:hover, .m-power:hover, .escena:hover, .probar:hover, .blanco:hover, .power:hover, #volver:hover { filter: brightness(1.18); }
+    .mosaico:hover { background: var(--tecla); }
+    .canal .abrir:hover::after { color: var(--texto); }
+  }
+
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 </head>
@@ -298,9 +442,10 @@
       <button class="pastilla oculta" id="p-viaje">Salir <b></b></button>
     </div>
     <div class="fila-hora"><div class="hora"></div><button id="p-luces"><b>-</b> prendidas</button></div>
+    <button class="avisos-alarma oculta"></button>
   </header>
   <div id="grilla-luces" aria-label="Salas"></div>
-  <section class="bloque-escenas"><div class="escenas" id="escenas"></div><div class="selector" id="selector"></div></section>
+  <section class="bloque-escenas"><div class="escenas" id="escenas"></div><div class="propias" id="propias"></div><div class="selector" id="selector"></div></section>
   <div class="teclas">
     <div class="mosaico m-rutina" id="m-despertador">
       <button class="abrir" aria-label="Ajustes del despertador"></button>
@@ -316,7 +461,8 @@
     </div>
     <button class="mosaico tecla-simple" id="m-noche"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>Noche</button>
     <button class="mosaico tecla-simple" id="microfono" aria-label="Hablarle al panel"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/></svg>Voz</button>
-    <button class="mosaico" id="m-amigo"><span class="ojitos"><i></i><i></i></span><span class="m-titulo" id="m-amigo-nombre">Licenciado Capsulito</span><span class="m-sub">charlá con él</span></button>
+    <button class="mosaico" id="m-amigo"><span class="ojitos"><i></i><i></i></span><span class="m-titulo" id="m-amigo-nombre">Licenciado Capsulito</span></button>
+    <button class="mosaico" id="m-dormir"><span class="m-titulo">Dormir</span><span class="m-sub"></span></button>
   </div>
   <!-- Datos que el resto de la página sigue llenando; en el inicio nuevo se ven en la tira de arriba -->
   <div class="oculta">
@@ -334,7 +480,7 @@
   <div class="oido"></div>
   <div class="respuesta"></div>
   <div class="ayuda">Probá: "prendé el living" · "apagá la cocina" · "apagá todo" · "escena cine" · "brillo al 50" · "luz azul" ·
-    "¿a qué hora salgo?" · "¿cómo está el clima?" · "despertador a las 6 y media" · "modo noche"</div>
+    "¿a qué hora salgo?" · "¿cómo está el clima?" · "despertador a las 6 y media" · "modo noche" · "me voy a dormir"</div>
 </div>
 
 <div id="musica" class="oculta">
@@ -351,7 +497,14 @@
 
 <div id="noche" class="oculta">
   <div class="hora"></div><div class="fecha"></div><div class="salida"></div>
+  <div class="avisos-alarma oculta"></div>
   <div class="pista">Tocá la pantalla para volver</div>
+</div>
+
+<div id="alarma" class="oculta" role="alertdialog" aria-label="Despertador sonando">
+  <div class="hora"></div><div class="por-que"></div>
+  <button class="parar-alarma">Apagar</button>
+  <button class="posponer">5 minutos más</button>
 </div>
 
 <script src="/tiempo-real.js"></script>
@@ -433,11 +586,20 @@ function mostrar(s) {
   detalle.classList.remove('oculta');
   inicio.classList.add('oculta');
   document.body.classList.toggle('en-amigo', s.classList.contains('amigo'));
+  marcarElegido();
   const anterior = pila[pila.length - 1];
-  document.getElementById('volver').lastChild.textContent = anterior ? anterior.querySelector('.nombre').textContent : 'Inicio';
+  document.getElementById('volver').lastChild.textContent = anterior ? anterior.querySelector('.nombre').textContent : enPC.matches ? 'Cerrar' : 'Inicio';
   pintarAmbiente();
 }
+// En la PC el inicio sigue a la vista con algo abierto: lo que se toca ahí reemplaza a lo abierto, no se apila
+const enPC = matchMedia('(min-width: 900px) and (min-height: 520px)');   // lo mismo que en los estilos
+let desdeInicio = false;
+inicio.addEventListener('click', () => { desdeInicio = true; setTimeout(() => { desdeInicio = false; }); }, true);
 function abrir(s) {
+  if (abierta && desdeInicio) {
+    pila.length = 0;
+    return mostrar(s);
+  }
   if (abierta) pila.push(abierta);
   history.pushState({ detalle: true }, '');
   mostrar(s);
@@ -449,9 +611,14 @@ function cerrar() {   // vuelve una pantalla
   if (anterior) return mostrar(anterior);
   abierta = null;
   document.body.classList.remove('en-amigo');
+  marcarElegido();
   detalle.classList.add('oculta');
   inicio.classList.remove('oculta');
   pintarAmbiente();
+}
+function marcarElegido() {   // en la PC, el canal de lo que está abierto al costado
+  for (const [id, m] of Object.entries(mosaicos)) m.classList.toggle('elegido', tarjetas[id] === abierta);
+  for (const x of Object.values(salas)) x.mosaico?.classList.toggle('elegido', x.pantalla === abierta);
 }
 function irAlInicio() {
   if (!abierta) return;
@@ -542,24 +709,29 @@ function mosaico(nombre, icono, alAbrir, alPrender) {
 }
 
 // Arrastrar el fader para arriba o para abajo cambia el brillo. Se mueve desde donde estaba (un toque solo no cambia nada).
+// En la PC el fader es la tarjeta entera: se arrastra de costado, y un clic sin arrastrar la abre.
 function arrastrarBrillo(m, id, brilloActual, alCambiar) {
   const f = m.querySelector('.fader');
-  let y0 = null, base, activo = false;
-  f.addEventListener('pointerdown', e => { y0 = e.clientY; base = brilloActual(); activo = false; f.setPointerCapture(e.pointerId); });
+  let desde = null, base, activo = false, acostado = false;
+  f.addEventListener('pointerdown', e => {
+    acostado = enPC.matches; desde = acostado ? e.clientX : e.clientY;
+    base = brilloActual(); activo = false; f.setPointerCapture(e.pointerId);
+  });
   f.addEventListener('pointermove', e => {
-    if (y0 == null) return;
-    const dy = y0 - e.clientY;
-    if (!activo) { if (Math.abs(dy) < 6) return; activo = true; m.classList.add('arrastrando'); }
-    const v = Math.max(1, Math.min(100, Math.round(base + dy / f.offsetHeight * 100)));
+    if (desde == null) return;
+    const d = acostado ? e.clientX - desde : desde - e.clientY;
+    if (!activo) { if (Math.abs(d) < 6) return; activo = true; m.classList.add('arrastrando'); }
+    const v = Math.max(1, Math.min(100, Math.round(base + d / (acostado ? f.offsetWidth : f.offsetHeight) * 100)));
     m.querySelector('.gran-pct').textContent = v;
     m.style.setProperty('--p', v + '%');
     m.classList.add('on');
     alCambiar(v);
     enviar(id, { encendida: true, brillo: v });
   });
-  const soltar = () => { m.classList.remove('arrastrando'); y0 = null; activo = false; };
+  const soltar = () => { m.classList.remove('arrastrando'); desde = null; };
   f.addEventListener('pointerup', soltar);
   f.addEventListener('pointercancel', soltar);
+  f.addEventListener('click', () => { if (enPC.matches && !activo) m.querySelector('.abrir').onclick(); });
 }
 
 // Refleja en la pantalla un cambio que se está mandando, sin esperar a la luz
@@ -856,6 +1028,9 @@ function ubicarMosaicos() {
     (sala ? sala.pantalla.querySelector('.miembros .grilla') : grillaLuces).appendChild(m);
     // Una luz que es una sala sola (la cocina) lleva el ícono de la sala
   }
+  const grandes = grillaLuces.querySelectorAll(':scope > .m-sala').length;
+  grillaLuces.classList.toggle('con-sala', grandes > 0 && grillaLuces.children.length > 1);
+  grillaLuces.style.setProperty('--chicas', Math.max(1, grillaLuces.children.length - 1));
   pintarSelector();
 }
 
@@ -880,6 +1055,9 @@ function pintarSalas() {
     m.classList.toggle('offline', !vivas.length);
     m.style.setProperty('--color', color);
     m.style.setProperty('--p', (sala.brillo || 0) + '%');
+    // La tarjeta de la PC lleva los colores de todas sus luces prendidas
+    const tonos = [...new Set(on.map(x => x.style.getPropertyValue('--color')))].map(c => `color-mix(in srgb, ${c} 66%, #fff)`);
+    tonos.length > 1 ? m.style.setProperty('--carta', `linear-gradient(110deg, ${tonos.join(', ')})`) : m.style.removeProperty('--carta');
     m.querySelector('.m-sub').textContent = lectura;
     m.querySelector('.puntos').innerHTML = ls.map(x => x.classList.contains('on') && !x.classList.contains('offline')
       ? `<i class="on" style="--c:${x.style.getPropertyValue('--color')}"></i>` : '<i></i>').join('');
@@ -958,6 +1136,111 @@ for (const [nombre, icono, cambios] of ESCENAS) {
   b.onclick = () => { aplicarEscena(cambios); b.classList.add('tocada'); setTimeout(() => b.classList.remove('tocada'), 300); };
   escenas.appendChild(b);
 }
+
+// ---- escenas propias: acomodás las luces, «guardar así» y queda (las guarda el servidor, sirven en todas las pantallas) ----
+let propias = [];
+const filaPropias = document.getElementById('propias');
+async function pedirEscenas(ruta, cuerpo) {
+  const r = await fetch('/api/escenas' + ruta, cuerpo && { method: 'POST', body: JSON.stringify(cuerpo) });
+  if (!r.ok && r.status === 404) throw new Error('El servidor del panel todavía no tiene esta función');
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || 'No se pudo');
+  return d;
+}
+async function aplicarPropia(e) {
+  const d = await pedirEscenas('/aplicar', { id: e.id });
+  Object.keys(e.luces).forEach(id => delete tocado[id]);   // lo que manda la escena vale más que el último toque
+  await refrescar();
+  return d.fallas;
+}
+const colorBlanco = v => PRESETS.reduce((a, b) => Math.abs(b[1] - v) < Math.abs(a[1] - v) ? b : a)[2];
+function pintarPropias() {
+  filaPropias.innerHTML = '';
+  for (const e of propias) {
+    const b = document.createElement('button');
+    b.className = 'propia';
+    b.innerHTML = '<span class="colores"></span><span class="txt"></span>';
+    b.querySelector('.txt').textContent = e.nombre;
+    for (const f of Object.values(e.luces).slice(0, 6)) {
+      const i = document.createElement('i');
+      if (f.encendida) i.style.setProperty('--c', f.color || colorBlanco(f.blanco));
+      b.querySelector('.colores').appendChild(i);
+    }
+    b.onclick = () => {
+      b.classList.add('tocada'); setTimeout(() => b.classList.remove('tocada'), 300);
+      aplicarPropia(e).catch(() => {});
+    };
+    filaPropias.appendChild(b);
+  }
+  const nueva = document.createElement('button');
+  nueva.className = 'propia nueva';
+  nueva.textContent = propias.length ? 'Editar' : 'Guardar cómo están las luces';
+  nueva.onclick = () => { pantEscenas.querySelector('.resultado').textContent = ''; pintarPantallaEscenas(); abrir(pantEscenas); };
+  filaPropias.appendChild(nueva);
+}
+async function cargarPropias() {
+  try { propias = await pedirEscenas(''); pintarPropias(); } catch (e) {}
+}
+
+const pantEscenas = document.createElement('section');
+pantEscenas.className = 'luz info ajustes';
+pantEscenas.innerHTML = `
+  <div class="cabecera"><h1 class="nombre">Mis escenas</h1></div>
+  <div class="explica">Acomodá las luces como te gustan, elegí cuáles entran y guardalas con un nombre.</div>
+  <div class="tarjeta"><div class="etiqueta">Luces que entran</div><div class="opciones luces"></div></div>
+  <div class="tarjeta"><label class="etiqueta" for="nombre-escena" style="display:block">Nombre</label>
+    <input class="campo" id="nombre-escena" maxlength="16" autocomplete="off" enterkeyhint="done"></div>
+  <button class="probar guardar-escena">Guardar así</button>
+  <div class="resultado" role="status"></div>
+  <div class="tarjeta lista-escenas"></div>`;
+detalle.appendChild(pantEscenas);
+const fueraDeLaNueva = new Set();
+function avisarEscena(texto, mal) {
+  const r = pantEscenas.querySelector('.resultado');
+  r.textContent = texto; r.classList.toggle('mal', !!mal);
+}
+async function guardarEscena(nombre, luces) {
+  try {
+    propias = await pedirEscenas('', { nombre, luces });
+    pintarPropias(); pintarPantallaEscenas();
+    const mudas = luces.filter(id => tarjetas[id]?.classList.contains('offline')).map(nombreLuz);
+    avisarEscena(`Guardada: ${nombre}` + (mudas.length ? `. No contestó: ${mudas.join(', ')}` : ''));
+    return true;
+  } catch (e) { avisarEscena(e.message, true); return false; }
+}
+function pintarPantallaEscenas() {
+  const ids = Object.keys(tarjetas);
+  chipsOpcion(pantEscenas.querySelector('.luces'), ids.map(id => [id, nombreLuz(id)]), ids.filter(id => !fueraDeLaNueva.has(id)),
+    id => { fueraDeLaNueva.has(id) ? fueraDeLaNueva.delete(id) : fueraDeLaNueva.add(id); pintarPantallaEscenas(); });
+  const lista = pantEscenas.querySelector('.lista-escenas');
+  lista.classList.toggle('oculta', !propias.length);
+  lista.innerHTML = '<div class="etiqueta">Guardadas</div>';
+  for (const e of propias) {
+    const f = document.createElement('div');
+    f.className = 'fila-escena';
+    f.innerHTML = '<span class="nombre-escena"></span><button class="pisar">Actualizar</button><button class="borrar">Borrar</button>';
+    f.querySelector('.nombre-escena').textContent = e.nombre;
+    f.querySelector('.pisar').onclick = () => guardarEscena(e.nombre, Object.keys(e.luces));
+    const borrar = f.querySelector('.borrar');
+    borrar.onclick = async () => {
+      if (!borrar.classList.contains('seguro')) {   // el primer toque pregunta
+        borrar.classList.add('seguro'); borrar.textContent = '¿Seguro?';
+        setTimeout(() => { borrar.classList.remove('seguro'); borrar.textContent = 'Borrar'; }, 3000);
+        return;
+      }
+      try { propias = await pedirEscenas('/borrar', { id: e.id }); avisarEscena(`Borrada: ${e.nombre}`); } catch (err) { avisarEscena(err.message, true); }
+      pintarPropias(); pintarPantallaEscenas();
+    };
+    lista.appendChild(f);
+  }
+}
+const campoEscena = pantEscenas.querySelector('.campo');
+pantEscenas.querySelector('.guardar-escena').onclick = async () => {
+  const nombre = campoEscena.value.trim();
+  if (!nombre) { avisarEscena('Poné un nombre', true); return campoEscena.focus(); }
+  if (await guardarEscena(nombre, Object.keys(tarjetas).filter(id => !fueraDeLaNueva.has(id)))) { campoEscena.value = ''; campoEscena.blur(); }
+};
+campoEscena.onkeydown = e => { if (e.key === 'Enter') pantEscenas.querySelector('.guardar-escena').click(); };
 
 // ---- reloj ----
 const hora = d => d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -1140,7 +1423,10 @@ async function guardarAjustes(cambios) {
   pintarRutinas();
 }
 async function cargarAjustes() {
-  try { ajustes = await (await fetch('/api/ajustes')).json(); } catch (e) {}
+  try {
+    ajustes = await (await fetch('/api/ajustes')).json();
+    localStorage.setItem('ajustes', JSON.stringify(ajustes));   // copia: la alarma suena aunque el servidor no ande
+  } catch (e) {}
   pintarRutinas();
 }
 
@@ -1155,14 +1441,16 @@ function pantallaRutina(modo, titulo, explica) {
       <div class="tarjeta"><div class="etiqueta">Días</div><div class="opciones dias"></div></div>` : ''}
     <div class="tarjeta"><div class="etiqueta">Luces</div><div class="opciones luces"></div></div>
     <div class="tarjeta"><div class="etiqueta minutos-titulo"></div><div class="opciones minutos"></div></div>
+    ${modo === 'despertador' ? `<div class="tarjeta"><div class="etiqueta">Sonido en el celu a la hora exacta</div><div class="opciones sonido"></div>
+      <button class="probar probar-sonido" style="margin-top:12px">Escuchar el sonido</button><div class="resultado" role="status"></div></div>` : ''}
     <div class="tarjeta renglon"><span class="ahora"></span></div>
     <div class="explica"></div>
-    <button class="probar">Probar ahora (versión rápida)</button>`;
+    <button class="probar probar-rutina">Probar ahora (versión rápida)</button>`;
   s.querySelector('.explica').textContent = explica;
   s.querySelector('.interruptor').onclick = () => guardarAjustes({ [modo]: { activo: !ajustes[modo].activo } });
   const h = s.querySelector('.hora-alarma');
   if (h) h.onchange = () => h.value && guardarAjustes({ [modo]: { hora: h.value } });
-  const probar = s.querySelector('.probar');
+  const probar = s.querySelector('.probar-rutina');
   probar.onclick = async () => {
     probar.textContent = 'Probando…';
     try { await fetch('/api/probar/' + modo, { method: 'POST' }); } catch (e) {}
@@ -1193,15 +1481,19 @@ function chipsOpcion(cont, valores, elegidos, alTocar) {
 }
 const alternarEn = (lista, v) => lista.includes(v) ? lista.filter(x => x !== v) : [...lista, v];
 
-function proximoDespertador(a) {
-  const [h, m] = a.hora.split(':').map(Number), ahora = new Date();
+function fechaDespertador(a, desde = new Date()) {   // la próxima vez que toca, o null
+  const [h, m] = a.hora.split(':').map(Number);
   for (let n = 0; n < 8; n++) {
-    const d = new Date(ahora.getFullYear(), ahora.getMonth(), ahora.getDate() + n, h, m);
-    const iso = d.getDay() || 7;
-    if (d > ahora && a.dias.includes(iso)) {
-      const inicio = hora(new Date(d - a.minutos * 60000));
+    const d = new Date(desde.getFullYear(), desde.getMonth(), desde.getDate() + n, h, m);
+    if (d > desde && a.dias.includes(d.getDay() || 7)) return { d, n };
+  }
+  return null;
+}
+function proximoDespertador(a) {
+  const prox = fechaDespertador(a);
+  if (prox) {
+      const { d, n } = prox, inicio = hora(new Date(d - a.minutos * 60000));
       return `${n === 0 ? 'hoy' : n === 1 ? 'mañana' : 'el ' + DIAS[d.getDay()]} de ${inicio} a ${a.hora}`;
-    }
   }
   return 'ningún día elegido';
 }
@@ -1230,6 +1522,10 @@ function pintarRutinas() {
   const d = ajustes.despertador, sd = pantallas.despertador, h = sd.querySelector('.hora-alarma');
   if (document.activeElement !== h) h.value = d.hora;
   chipsOpcion(sd.querySelector('.dias'), DIAS_CORTOS, d.dias, n => guardarAjustes({ despertador: { dias: alternarEn(d.dias, n) } }));
+  if (d.sonido) chipsOpcion(sd.querySelector('.sonido'), [['siempre', 'Siempre'], ['falla', 'Solo si falla una luz'], ['nunca', 'Nunca']], [d.sonido],
+    v => guardarAjustes({ despertador: { sonido: v } }));
+  pintarDormir();
+  pintarAvisosAlarma();
   const md = document.getElementById('m-despertador');
   md.querySelector('.m-grande').textContent = d.hora;
   md.querySelector('.m-sub').textContent = d.activo ? resumirDias(d.dias) : 'apagado';
@@ -1251,8 +1547,159 @@ function pintarRutinas() {
   const t = ajustes.trabajo;
   document.querySelector('#m-trabajo .m-sub').textContent = t.activo ? `${t.minutos} min antes de salir` : 'Apagado';
 }
+
+// ---- dormir: las luces prendidas bajan de a poco y se apagan (lo hace el servidor) ----
+const dormir = document.createElement('section');
+dormir.className = 'luz info ajustes';
+dormir.dataset.ambiente = '#1a1626';
+dormir.innerHTML = `
+  <div class="cabecera"><h1 class="nombre">Dormir</h1></div>
+  <div class="explica">Las luces elegidas que estén prendidas bajan de a poco, cada una con su color, hasta apagarse. Si tocás una, esa queda como la pusiste.</div>
+  <div class="tarjeta"><div class="etiqueta">Cuánto tardan en apagarse</div><div class="opciones minutos"></div></div>
+  <div class="tarjeta"><div class="etiqueta">Luces</div><div class="opciones luces"></div></div>
+  <button class="probar empezar"></button>
+  <div class="resultado" role="status"></div>`;
+detalle.appendChild(dormir);
+document.getElementById('m-dormir').onclick = () => { dormir.querySelector('.resultado').textContent = ''; abrir(dormir); };
+const bajando = () => ajustes?.estado?.dormir?.avance != null;
+async function mandarDormir(empezar) {
+  const r = await fetch('/api/dormir', { method: 'POST', body: JSON.stringify({ empezar }) });
+  if (r.status === 404) throw new Error('El servidor del panel todavía no tiene esta función');
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error);
+  ajustes = d;
+  pintarRutinas();
+}
+dormir.querySelector('.empezar').onclick = async () => {
+  const caja = dormir.querySelector('.resultado');
+  caja.className = 'resultado';
+  caja.textContent = '…';
+  try { const empezar = !bajando(); await mandarDormir(empezar); caja.textContent = empezar ? 'Que descanses.' : 'Cortado: las luces quedan como están.'; }
+  catch (e) { caja.textContent = e.message; caja.classList.add('mal'); }
+};
+function pintarDormir() {
+  const a = ajustes.dormir, m = document.getElementById('m-dormir');
+  m.classList.toggle('oculta', !a);   // servidor viejo: no lo tiene
+  if (!a) return;
+  const e = ajustes.estado?.dormir || {};
+  chipsOpcion(dormir.querySelector('.minutos'), [10, 20, 30, 45, 60].map(n => [n, n + ' min']), [a.minutos], n => guardarAjustes({ dormir: { minutos: n } }));
+  chipsOpcion(dormir.querySelector('.luces'), Object.keys(tarjetas).map(id => [id, nombreLuz(id)]), a.luces,
+    id => guardarAjustes({ dormir: { luces: alternarEn(a.luces, id) } }));
+  dormir.querySelector('.empezar').textContent = bajando() ? `Cortar (se apagan a las ${hora(new Date(e.hasta))})` : 'Empezar';
+  m.classList.toggle('activa', bajando());
+  m.querySelector('.m-sub').textContent = bajando() ? `hasta ${hora(new Date(e.hasta))}` : `${a.minutos} min`;
+}
+
+// ---- alarma con sonido ----
+// Suena la página, solo en el celu del panel (localhost), con el reloj propio y la última copia de los ajustes:
+// así despierta aunque el servidor o las luces fallen. Chrome no deja sonar hasta que se toca la pantalla una vez.
+const SUENA_ACA = ['localhost', '127.0.0.1'].includes(location.hostname);
+const alarma = document.getElementById('alarma');
+let audio = null, bateria = null, sonando = null, posponer = 0, porMarcar = null, revisado = Date.now() - 3 * 60000;   // si se recargó recién, no se la pierde
+try { const p = +localStorage.getItem('posponer'); if (p > Date.now() - 10 * 60000) posponer = p; } catch (e) {}   // por si se recarga en esos 5 minutos
+function fijarPosponer(cuando) { posponer = cuando; try { localStorage.setItem('posponer', cuando); } catch (e) {} }
+// La alarma del día se da por hecha recién cuando sonó de verdad o la apagaste: si el audio estaba bloqueado, al recargar insiste
+function marcarSono() { if (porMarcar) try { localStorage.setItem('alarma-sono', porMarcar); porMarcar = null; } catch (e) {} }
+function prepararAudio() {
+  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if (audio.state !== 'running') audio.resume().then(pintarAvisosAlarma, () => {}); } catch (e) {}
+}
+const puedeSonar = () => !!audio && audio.state === 'running';
+if (SUENA_ACA) { prepararAudio(); addEventListener('pointerup', () => { if (!puedeSonar()) prepararAudio(); }, true); }
+navigator.getBattery?.().then(b => { bateria = b; ['chargingchange', 'levelchange'].forEach(x => b.addEventListener(x, pintarAvisosAlarma)); pintarAvisosAlarma(); }).catch(() => {});
+
+function campanada(volumen) {   // tres notas que suben
+  if (!puedeSonar()) return;
+  [523, 659, 784].forEach((f, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t0 = audio.currentTime + i * .28;
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(.0001, t0);
+    g.gain.exponentialRampToValueAtTime(volumen, t0 + .03);
+    g.gain.exponentialRampToValueAtTime(.0001, t0 + .9);
+    o.connect(g).connect(audio.destination); o.start(t0); o.stop(t0 + 1);
+  });
+}
+function sonar(porQue) {
+  if (sonando) return;
+  prepararAudio();
+  const desde = Date.now();
+  alarma.querySelector('.por-que').textContent = porQue;
+  alarma.classList.remove('oculta');
+  const vuelta = () => {
+    if (puedeSonar()) marcarSono(); else prepararAudio();
+    const seg = (Date.now() - desde) / 1000;
+    if (seg > 600) return callar();   // a los 10 minutos se calla sola
+    campanada(Math.min(.9, .12 + seg / 60));   // arranca suave y en menos de un minuto está fuerte
+  };
+  sonando = setInterval(vuelta, 2000);
+  vuelta();
+}
+function callar() { marcarSono(); clearInterval(sonando); sonando = null; alarma.classList.add('oculta'); ultimoToque = Date.now(); }
+alarma.querySelector('.parar-alarma').onclick = callar;
+alarma.querySelector('.posponer').onclick = () => { fijarPosponer(Date.now() + 5 * 60000); callar(); };
+
+async function queFallo() {   // lo que no anduvo, o '' si las luces están bien
+  const pedir = async ruta => (await fetch(ruta, { signal: AbortSignal.timeout(5000) })).json();
+  try {
+    const [a, luces] = await Promise.all([pedir('/api/ajustes'), pedir('/api/luces')]);
+    const mal = luces.filter(l => a.despertador.luces.includes(l.id) && (!l.online || !l.encendida)).map(l => l.nombre);
+    return mal.length ? 'No se prendió: ' + mal.join(', ') : '';
+  } catch (e) { return 'El servidor de las luces no contesta'; }
+}
+async function revisarAlarma() {
+  const ahora = Date.now(), desde = revisado;
+  revisado = ahora;
+  if (!SUENA_ACA) return;
+  if (posponer && ahora >= posponer) { fijarPosponer(0); return sonar('Pasaron los 5 minutos'); }
+  const d = ajustes?.despertador;
+  if (!d?.activo || !d.sonido || d.sonido === 'nunca') return;
+  const toca = fechaDespertador(d, new Date(desde - 1));
+  if (!toca || +toca.d > ahora || ahora - toca.d > 10 * 60000) return;   // tarde de más (el celu estuvo dormido): no
+  try { if (localStorage.getItem('alarma-sono') === String(+toca.d)) return; } catch (e) {}
+  porMarcar = String(+toca.d);
+  if (d.sonido === 'siempre') sonar('Buen día');
+  // El servidor revisa cada 10 s: se le da tiempo a mandar la última orden antes de decir que una luz falló
+  let falla = await queFallo();
+  for (let i = 0; falla && i < 5; i++) { await new Promise(ok => setTimeout(ok, 4000)); falla = await queFallo(); }
+  if (falla && d.sonido === 'falla') sonar(falla);
+  else if (falla) alarma.querySelector('.por-que').textContent = falla;
+  else if (d.sonido === 'falla') marcarSono();
+}
+setInterval(revisarAlarma, 1000);
+pantallas.despertador.querySelector('.probar-sonido').onclick = () => {
+  prepararAudio();
+  const caja = pantallas.despertador.querySelector('.resultado');
+  setTimeout(() => {
+    campanada(.6);
+    caja.textContent = !puedeSonar() ? 'El navegador no deja sonar en esta pantalla.'
+      : SUENA_ACA ? 'Si no lo escuchaste, subí el volumen multimedia del celu.' : 'Acá se escucha, pero la alarma suena solo en el celu del panel.';
+  }, 150);
+};
+
+// La noche anterior (12 horas antes) avisa lo que puede hacerla fallar
+function avisosDeAlarma() {
+  const d = ajustes?.despertador, prox = d?.activo && fechaDespertador(d);
+  if (!prox || prox.d - Date.now() > 12 * 3600000) return [];
+  const lista = [], caidas = d.luces.filter(id => tarjetas[id]?.classList.contains('offline')).map(nombreLuz);
+  if (!d.luces.length) lista.push('no elegiste ninguna luz');
+  if (caidas.length) lista.push('sin conexión: ' + caidas.join(', '));
+  if (SUENA_ACA && bateria && !bateria.charging) lista.push(`el celu no está cargando (${Math.round(bateria.level * 100)} %)`);
+  if (SUENA_ACA && d.sonido && d.sonido !== 'nunca' && !puedeSonar()) lista.push('tocá la pantalla para habilitar el sonido');
+  return lista;
+}
+function pintarAvisosAlarma() {
+  const lista = avisosDeAlarma();
+  document.querySelectorAll('.avisos-alarma').forEach(x => {
+    x.classList.toggle('oculta', !lista.length);
+    x.textContent = lista.length ? `Alarma de las ${ajustes.despertador.hora}: ${lista.join(' · ')}` : '';
+  });
+}
+document.querySelector('#inicio .avisos-alarma').onclick = () => abrir(pantallas.despertador);
+
+try { ajustes = JSON.parse(localStorage.getItem('ajustes')); } catch (e) {}
 cargarAjustes();
 setInterval(cargarAjustes, 15000);   // para ver el avance de las rutinas casi en vivo
+cargarPropias();
+setInterval(cargarPropias, 60000);   // por si se guardó una desde otra pantalla
 
 // ---- hablarle al panel (usa el reconocimiento de voz de Chrome) ----
 const voz = document.getElementById('voz');
@@ -1369,6 +1816,11 @@ function entenderComando(texto) {
     return `Para llegar a las ${hora(new Date(v.llegada))} tenés que salir a las ${hora(new Date(v.salida))}. El viaje tarda ${v.minutos} minutos` +
       (v.demora ? `, con ${v.demora} de demora por tráfico.` : ', sin demoras por tráfico.');
   }
+  if (/(me voy a dormir|apagado gradual)/.test(t)) {
+    if (!ajustes?.dormir) return 'El servidor todavía no tiene el apagado gradual.';
+    mandarDormir(true).catch(() => {});
+    return `Que descanses. Bajo las luces en ${ajustes.dormir.minutos} minutos.`;
+  }
   if (/(clima|temperatura|llueve|llover|lluvia|tiempo|frio hace|calor hace)/.test(t)) {
     const c = datosClima && datosClima.casa;
     if (!c || !c.ok) return 'Todavía no tengo el clima.';
@@ -1376,6 +1828,8 @@ function entenderComando(texto) {
     return `En casa hace ${Math.round(c.temp)} grados, ${(tt ? tt[1] : 'variable').toLowerCase()}. ` +
       `La probabilidad de lluvia en las próximas 3 horas es del ${c.lluvia_3h} por ciento.`;
   }
+  const propia = propias.find(e => t.includes('escena ' + sinTildes(e.nombre)));
+  if (propia) { aplicarPropia(propia).catch(() => {}); return `Escena ${propia.nombre}.`; }
   // Escenas ("escena cine", o solo "cine", "relax", "tenue")
   for (const [nombre, , cambios] of ESCENAS) {
     const clave = sinTildes(nombre);

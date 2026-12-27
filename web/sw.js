@@ -1,6 +1,6 @@
 // Copia de la página del panel para que la app abra aunque el servidor del celular todavía no arrancó
 // (por ejemplo, el primer minuto después de prenderlo). Siempre intenta primero la versión del servidor.
-const CACHE = 'panel-v2';
+const CACHE = 'panel-v3';
 const ARCHIVOS = ['/', '/manifest.webmanifest', '/icono.svg', '/tiempo-real.js'];
 
 self.addEventListener('install', e => {

@@ -27,7 +27,7 @@ import tiempo_real
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(BASE, "web")
-PUERTO = 8080
+PUERTO = int(os.environ.get("PANEL_PUERTO") or 8080)
 DEMO = "--demo" in sys.argv
 CANAL = tiempo_real.Canal()   # pantallas conectadas por WebSocket (ver tiempo_real.py)
 TIPOS = {".html": "text/html; charset=utf-8", ".svg": "image/svg+xml",
@@ -37,38 +37,66 @@ if not DEMO:
     import tinytuya
 
 
-class LuzFalsa:
+class RecuerdaBrillo:
+    """El apagado gradual deja la lámpara en 1 %. Acá se recuerda cómo estaba antes, para que la próxima vez que la
+    prendas vuelva así y no casi a oscuras."""
+    al_prender = None
+
+    def _con_recuerdo(self, cambios):
+        antes = self.al_prender
+        if not antes:
+            return cambios
+        if "color" in cambios or "blanco" in cambios:
+            return {**cambios, "brillo": cambios.get("brillo") or antes["brillo"]}
+        if cambios.get("encendida") and not cambios.get("brillo"):
+            return dict(antes)
+        return cambios
+
+
+class LuzFalsa(RecuerdaBrillo):
     """Luz simulada para el modo demo."""
 
     def __init__(self, nombre, ident):
         self.nombre, self.id = nombre, ident
         self.encendida, self.brillo, self.color = True, 80, "#ffb347"
+        self.blanco = None   # 0-100 si está en modo blanco; None si está en modo color
 
     def estado(self):
-        return {"id": self.id, "nombre": self.nombre, "online": True,
-                "encendida": self.encendida, "brillo": self.brillo, "color": self.color}
+        return {"id": self.id, "nombre": self.nombre, "online": True, "encendida": self.encendida,
+                "brillo": self.al_prender["brillo"] if self.al_prender else self.brillo, "color": self.color}
 
-    def aplicar(self, cambios):
+    def aplicar(self, cambios, si=None):
+        if si and not si():
+            return
+        cambios = self._con_recuerdo(cambios)
+        if cambios.get("encendida"):
+            self.al_prender = None
         if "encendida" in cambios:
             self.encendida = bool(cambios["encendida"])
         if "brillo" in cambios:
             self.brillo = int(cambios["brillo"])
         if "color" in cambios:
-            self.color = cambios["color"]
+            self.color, self.blanco = cambios["color"], None
         if "blanco" in cambios:
+            self.blanco = max(0, min(100, int(cambios["blanco"])))
             self.color = ("#ffb86b", "#fff1dc", "#cfe3ff")[min(2, int(cambios["blanco"]) // 34)]
 
     def rapido(self, color, brillo):
         self.aplicar({"encendida": False} if brillo <= 0 else {"encendida": True, "color": color, "brillo": brillo})
 
 
+def tono_blanco(temperatura):
+    """Color con el que se muestra un blanco: 0 = cálido, 100 = frío."""
+    t = min(1, max(0, temperatura / 100))
+    cal, fri = (255, 184, 107), (207, 227, 255)
+    return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(cal, fri))
+
+
 def color_hex(estado):
     """Color a mostrar. En modo color viene como HSV hexadecimal (HHHHSSSSVVVV); en blanco, un tono cálido."""
     c = estado.get("colour")
     if estado.get("mode") != "colour" or not isinstance(c, str) or len(c) != 12:
-        t = min(1, max(0, (estado.get("colourtemp") or 0) / 1000))
-        cal, fri = (255, 184, 107), (207, 227, 255)
-        return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(cal, fri))
+        return tono_blanco((estado.get("colourtemp") or 0) / 10)
     h, s = int(c[0:4], 16) / 360, int(c[4:8], 16) / 1000
     r, g, b = colorsys.hsv_to_rgb(h, s, 1)
     return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
@@ -83,8 +111,23 @@ def brillo_real(estado):
     return max(1, round((estado.get("brightness") or 1000) / 10))
 
 
-class LuzTuya:
-    """Luz real controlada por la red local con TinyTuya."""
+class SinConexion(RuntimeError):
+    """La luz no contestó, así que el cambio no se hizo."""
+
+
+# TinyTuya no lanza un error si la luz no contesta: lo devuelve. Estos son los de "no llegó" (conexión, espera
+# vencida, fuera de la red, clave o versión); sin mirarlos, el despertador creía haber prendido una luz desenchufada.
+ERRORES_DE_RED = ("901", "902", "905", "914")
+CADA_CUANTO_SEG = 5        # cada cuánto se le pregunta a cada luz cómo está
+CADA_CUANTO_CAIDA_SEG = 15   # a una que no contesta, menos seguido
+PRIMERA_ESPERA_SEG = 4     # recién arrancado todavía no se sabe nada: cuánto se espera la primera respuesta
+
+
+class LuzTuya(RecuerdaBrillo):
+    """Luz real controlada por la red local con TinyTuya.
+
+    Preguntarle a una luz tarda (y varios segundos si está desenchufada), así que de eso se ocupa un hilo por luz
+    (vigilar) y estado() contesta al instante con lo último que se supo."""
 
     def __init__(self, datos):
         self.datos = datos
@@ -100,6 +143,10 @@ class LuzTuya:
         self.pendiente, self.mandando = None, False
         self.ultimo_estado = None
         self.buscando, self.ultima_busqueda = False, 0
+        self.blanco = None   # 0-100 si está en modo blanco; None si está en modo color
+        self.online = False
+        self.ya_se_sabe = threading.Event()   # llegó la primera respuesta
+        self.preguntar_ya = threading.Event()
 
     def reubicar(self):
         """Si la luz no contesta, puede que el router le haya dado otra dirección (IP), por ejemplo después de un
@@ -190,42 +237,100 @@ class LuzTuya:
             self.dev = dev
         return self.dev
 
-    def estado(self):
-        base = {"id": self.id, "nombre": self.nombre}
-        if self.ultimo_estado and time.time() - self.ultimo_rapido < 5:
-            # Durante la música o un efecto no se le pregunta: la luz anda lenta y cada consulta atrasa los cambios
-            return self.ultimo_estado
-        try:
-            with self.lock:
-                e = self._conectar().state()
-            if "Error" in e:
-                self.reubicar()
-                return {**base, "online": False}
-            self.brillo = brillo_real(e)
-            self.ultimo_estado = {**base, "online": True, "encendida": bool(e.get("is_on")),
-                                  "brillo": self.brillo, "color": color_hex(e)}
-            return self.ultimo_estado
-        except Exception:
-            self.reubicar()
-            return {**base, "online": False}
+    def vigilar(self):
+        """Hilo propio de la luz: le pregunta cada tanto cómo está. Si cambió por afuera (la app Smart Life, la llave
+        de la pared), avisa a las pantallas conectadas."""
+        while True:
+            antes = self.estado() if self.ya_se_sabe.is_set() else None
+            self.consultar()
+            if antes is not None and self.estado() != antes:
+                avisar_luces([self.id])
+            if self.preguntar_ya.wait(CADA_CUANTO_SEG if self.online else CADA_CUANTO_CAIDA_SEG):
+                time.sleep(.5)   # que la luz termine de cambiar; de paso junta varios cambios seguidos
+                self.preguntar_ya.clear()
 
-    def aplicar(self, cambios):
+    def consultar(self, igual=False):
+        """Le pregunta a la luz cómo está y lo guarda. Es lo que tarda."""
+        if not igual and self.ultimo_estado and time.time() - self.ultimo_rapido < 5:
+            return   # durante la música o un efecto no: la luz anda lenta y cada consulta atrasa los cambios
+        with self.lock:   # se guarda con el candado puesto: así una respuesta vieja no pisa un cambio nuevo
+            try:
+                e = self._conectar().state()
+                if "Error" in e:
+                    raise SinConexion(str(e["Error"]))
+                self.brillo = brillo_real(e)
+                self.blanco = None if e.get("mode") == "colour" else round(min(1000, max(0, e.get("colourtemp") or 0)) / 10)
+                if e.get("is_on"):   # la prendieron por otro lado (Smart Life, la llave)
+                    self.al_prender = None
+                self._guardar(bool(e.get("is_on")), color_hex(e))
+            except Exception:
+                self._se_cayo()
+            finally:
+                self.ya_se_sabe.set()
+
+    def _se_cayo(self):   # con el candado puesto
+        self.online = False
+        self.ya_se_sabe.set()
+        olvidar_enviado(self.id)   # si vuelve, vuelve apagada o como sea: la rutina en curso se la manda de nuevo
+        self.reubicar()
+
+    def _guardar(self, encendida, color):
+        self.ultimo_estado = {"id": self.id, "nombre": self.nombre, "online": True, "encendida": encendida,
+                              "brillo": self.brillo, "color": color}
+        self.online = True
+
+    def estado(self):
+        """Lo último que se supo de la luz, sin ir a preguntarle."""
+        self.ya_se_sabe.wait(PRIMERA_ESPERA_SEG)
+        if self.online and self.ultimo_estado:
+            antes = self.al_prender
+            return {**self.ultimo_estado, "brillo": antes["brillo"]} if antes else dict(self.ultimo_estado)
+        return {"id": self.id, "nombre": self.nombre, "online": False}
+
+    def _ver(self, respuesta):
+        if isinstance(respuesta, dict) and str(respuesta.get("Err")) in ERRORES_DE_RED:
+            raise SinConexion("sin conexión")
+
+    def aplicar(self, cambios, si=None):
+        """Cambia la luz; lanza SinConexion si no contestó. `si` se mira justo antes de mandar, con el candado puesto:
+        si da falso no se hace nada (para que una rutina no pise lo que acabás de tocar)."""
         with self.lock:
-            dev = self._conectar()
-            brillo = max(1, min(100, int(cambios.get("brillo") or self.brillo)))
-            if "color" in cambios:
-                # En modo color el brillo va dentro del color: se manda junto, así elegir un color no lo sube al 100%
-                c = cambios["color"].lstrip("#")
-                h, s, _ = colorsys.rgb_to_hsv(int(c[0:2], 16) / 255, int(c[2:4], 16) / 255, int(c[4:6], 16) / 255)
-                dev.set_hsv(h, s, brillo / 100)
-            elif "blanco" in cambios:
-                dev.set_white_percentage(brillo, max(0, min(100, int(cambios["blanco"]))))
-            elif "brillo" in cambios:
-                dev.set_brightness_percentage(brillo)
-            if "color" in cambios or "blanco" in cambios or "brillo" in cambios:
-                self.brillo = brillo
-            if "encendida" in cambios:
-                (dev.turn_on if cambios["encendida"] else dev.turn_off)()
+            if si and not si():
+                return
+            try:
+                self._aplicar(self._con_recuerdo(cambios))
+                if cambios.get("encendida"):
+                    self.al_prender = None
+            except (ValueError, TypeError, KeyError):   # una orden mal escrita no es una luz caída
+                raise
+            except Exception as e:
+                self._se_cayo()
+                raise e if isinstance(e, SinConexion) else SinConexion(str(e) or "sin conexión") from e
+            finally:
+                self.preguntar_ya.set()   # confirmar enseguida cómo quedó
+
+    def _aplicar(self, cambios):
+        dev = self._conectar()
+        brillo = max(1, min(100, int(cambios.get("brillo") or self.brillo)))
+        antes = self.ultimo_estado or {}
+        encendida, color, blanco = antes.get("encendida", False), antes.get("color", "#ffb347"), self.blanco
+        if "color" in cambios:
+            # En modo color el brillo va dentro del color: se manda junto, así elegir un color no lo sube al 100%
+            color, blanco = cambios["color"].lower(), None
+            c = color.lstrip("#")
+            h, s, _ = colorsys.rgb_to_hsv(int(c[0:2], 16) / 255, int(c[2:4], 16) / 255, int(c[4:6], 16) / 255)
+            self._ver(dev.set_hsv(h, s, brillo / 100))
+        elif "blanco" in cambios:
+            blanco = max(0, min(100, int(cambios["blanco"])))
+            color = tono_blanco(blanco)
+            self._ver(dev.set_white_percentage(brillo, blanco))
+        elif "brillo" in cambios:
+            self._ver(dev.set_brightness_percentage(brillo))
+        if "encendida" in cambios:
+            encendida = bool(cambios["encendida"])
+            self._ver((dev.turn_on if encendida else dev.turn_off)())
+        self.brillo, self.blanco = brillo, blanco
+        self._guardar(encendida, color)
 
 
 LOCK_DEVICES = threading.Lock()
@@ -301,9 +406,10 @@ class Grupo:
 
     def aplicar(self, cambios):
         """Manda el cambio a todas al mismo tiempo, así se prenden juntas y no de a una."""
-        _, fallas = en_paralelo(lambda l: l.aplicar(dict(cambios)), self.luces())
-        if fallas:
-            raise RuntimeError("no pude cambiar " + ", ".join(fallas))
+        luces = self.luces()
+        _, fallas = en_paralelo(lambda l: l.aplicar(dict(cambios)), luces)
+        if fallas and len(fallas) == len(luces):   # con una desenchufada, las demás igual cambiaron
+            raise SinConexion("no pude cambiar " + ", ".join(fallas))
 
 
 def cargar_grupos():
@@ -365,7 +471,8 @@ CORRIENDO = {}   # id de sala -> {"efecto": nombre, "parar": Event}
 
 
 def parar_efectos(ids):
-    """Corta los efectos que usan alguna de estas luces."""
+    """Corta los efectos que usan alguna de estas luces, y las saca del apagado gradual."""
+    soltar_dormir(ids)
     for sala, e in list(CORRIENDO.items()):
         if set(ids) & set(GRUPOS[sala].ids):
             e["parar"].set()
@@ -549,7 +656,9 @@ CLIMA = Cache(10 * 60, calcular_clima)
 
 RUTA_AJUSTES = os.path.join(BASE, "ajustes-demo.json" if DEMO else "ajustes.json")
 AJUSTES_BASE = {
-    "despertador": {"activo": False, "hora": "06:30", "dias": [1, 2, 3, 4, 5, 6], "luces": None, "minutos": 20},
+    "despertador": {"activo": False, "hora": "06:30", "dias": [1, 2, 3, 4, 5, 6], "luces": None, "minutos": 20,
+                    "sonido": "siempre"},   # siempre | falla (solo si alguna luz no anduvo) | nunca
+    "dormir": {"luces": None, "minutos": 20},
     "trabajo": {"activo": False, "luces": None, "minutos": 30},
 }
 LOCK_AJUSTES = threading.Lock()
@@ -577,11 +686,19 @@ def guardar_ajustes(nuevos):
         d = ajustes["despertador"]
         h, m = (int(x) for x in d["hora"].split(":"))
         d["hora"] = f"{h % 24:02d}:{m % 60:02d}"
+        if d["sonido"] not in ("siempre", "falla", "nunca"):
+            raise ValueError("sonido desconocido")
         for modo in ajustes.values():
             modo["minutos"] = max(1, min(120, int(modo["minutos"])))
-        with open(RUTA_AJUSTES, "w", encoding="utf-8") as f:
-            json.dump(ajustes, f, ensure_ascii=False, indent=2)
+        guardar_json(RUTA_AJUSTES, ajustes)
         return ajustes
+
+
+def guardar_json(ruta, datos):
+    """Escribe aparte y recién al final reemplaza: si el celu se apaga en el medio, no queda un archivo cortado."""
+    with open(ruta + ".nuevo", "w", encoding="utf-8") as f:
+        json.dump(datos, f, ensure_ascii=False, indent=2)
+    os.replace(ruta + ".nuevo", ruta)
 
 
 def mezclar(a, b, t):
@@ -607,7 +724,13 @@ def semaforo(p):
 
 ENVIADO = {}   # (modo, id de luz) -> último cambio mandado, para no repetir lo mismo cada vuelta
 # Lo que está haciendo cada rutina, para mostrarlo en el panel y entender qué pasó si algo falla
-ESTADO = {"despertador": {}, "trabajo": {}}
+ESTADO = {"despertador": {}, "trabajo": {}, "dormir": {}}
+
+
+def olvidar_enviado(ident):
+    for clave in list(ENVIADO):
+        if clave[1] == ident:
+            ENVIADO.pop(clave, None)
 
 
 def anotar(texto):
@@ -649,21 +772,22 @@ def _mandar_luces():
 
 
 def aplicar_a(ids, cambios, modo):
-    parar_efectos(ids)   # las rutinas mandan sobre los efectos
-    for ident in ids:
-        luz = LUCES.get(ident)
-        if luz is None or ENVIADO.get((modo, ident)) == cambios:
-            continue
-        try:
-            luz.aplicar(cambios)
-            ENVIADO[(modo, ident)] = cambios
-            if modo in ESTADO:
-                ESTADO[modo].update(ultimo=datetime.now().astimezone().isoformat(timespec="seconds"), error=None)
-        except Exception as e:
-            anotar(f"{modo}: no pude cambiar {luz.nombre}: {e}")
-            if modo in ESTADO:
-                ESTADO[modo]["error"] = f"{luz.nombre}: {e}"
+    """Una rutina cambia estas luces, todas a la vez. La que falla queda para reintentar en la próxima vuelta."""
+    parar_efectos(ids)   # las rutinas mandan sobre los efectos y el apagado gradual
+    luces = [LUCES[i] for i in ids if i in LUCES and ENVIADO.get((modo, i)) != cambios]
+
+    def una(luz):
+        luz.aplicar(cambios)
+        ENVIADO[(modo, luz.id)] = cambios
+    _, fallas = en_paralelo(una, luces)
+    if fallas:
+        anotar(f"{modo}: no pude cambiar {', '.join(fallas)}")
+    if modo in ESTADO:
+        ESTADO[modo]["error"] = ", ".join(fallas) or None
+        if len(fallas) < len(luces):
+            ESTADO[modo]["ultimo"] = datetime.now().astimezone().isoformat(timespec="seconds")
     avisar_luces(ids)
+    return not fallas
 
 
 def parpadear(ids, veces=4):
@@ -688,14 +812,15 @@ def vuelta_automatica(ahora):
         h, m = (int(x) for x in d["hora"].split(":"))
         hora = ahora.replace(hour=h, minute=m, second=0, microsecond=0)
         inicio = hora - timedelta(minutes=d["minutos"])
-        if inicio <= ahora <= hora + timedelta(minutes=2):
+        gracia = hora + timedelta(minutes=5)   # si a la hora una luz no contesta, se insiste un rato más
+        if inicio <= ahora <= gracia:
             p = min(1, (ahora - inicio) / (hora - inicio))
             ESTADO["despertador"].update(avance=round(p, 3), hasta=hora.isoformat(timespec="seconds"))
-            aplicar_a(d["luces"], amanecer(p), "despertador")
-            if ahora >= hora:
+            salio = aplicar_a(d["luces"], amanecer(p), "despertador")
+            if ahora >= hora and (salio or ahora >= gracia - timedelta(seconds=30)):
                 HECHO.add(("despertador", ahora.date()))
                 ESTADO["despertador"]["avance"] = None
-                anotar("despertador: terminado")
+                anotar("despertador: terminado" + ("" if salio else " (con luces que no contestaron)"))
     t = a["trabajo"]
     if t["activo"]:
         v = VIAJE.obtener()
@@ -730,6 +855,170 @@ def bucle_automatico():
         except Exception as e:
             anotar(f"Error en despertador/modo trabajo: {e}")
         time.sleep(10)
+
+
+# ---- Apagado gradual ("me voy a dormir") ----
+# El amanecer al revés: las luces que están prendidas bajan de a poco, cada una con su color, y al final se apagan.
+# Si tocás una en el medio, esa queda como la pusiste y las demás siguen.
+
+DORMIR = {"tanda": None}   # {"ids": luces que siguen bajando, "parar": Event} o None
+LOCK_DORMIR = threading.Lock()
+
+
+def foto_luz(luz):
+    """Cómo está la luz ahora, escrito como la orden que la vuelve a dejar así. None si no contesta."""
+    if time.time() - getattr(luz, "ultimo_rapido", 0) < 15:
+        luz.consultar(igual=True)   # venía de un efecto o de la música: lo guardado es de antes
+    e = luz.estado()
+    if not e.get("online"):
+        return None
+    if not e["encendida"]:
+        return {"encendida": False}
+    modo = {"color": e["color"]} if luz.blanco is None else {"blanco": luz.blanco}
+    return {"encendida": True, "brillo": e["brillo"], **modo}
+
+
+def fotos_de(ids):
+    fotos, _ = en_paralelo(foto_luz, [LUCES[i] for i in ids])
+    return {i: f for i, f in zip(ids, fotos) if f}
+
+
+def soltar_dormir(ids):
+    """Estas luces las tocó alguien (o las usa otra rutina): el apagado gradual no las maneja más."""
+    with LOCK_DORMIR:
+        tanda = DORMIR["tanda"]
+        if tanda:
+            tanda["ids"] -= set(ids)
+            if not tanda["ids"]:
+                _terminar_dormir()
+
+
+def _terminar_dormir():   # con LOCK_DORMIR puesto
+    DORMIR["tanda"]["parar"].set()
+    DORMIR["tanda"] = None
+    ESTADO["dormir"].update(avance=None, hasta=None)
+
+
+def cancelar_dormir():
+    with LOCK_DORMIR:
+        if DORMIR["tanda"]:
+            _terminar_dormir()
+
+
+def empezar_dormir(ids, minutos):
+    """Devuelve cuántas luces van a bajar (solo las que están prendidas)."""
+    ids = [i for i in ids if i in LUCES]
+    parar_efectos(ids)
+    cancelar_dormir()
+    fotos = {i: f for i, f in fotos_de(ids).items() if f["encendida"]}
+    if not fotos:
+        return 0
+    tanda = {"ids": set(fotos), "parar": threading.Event()}
+    segundos = minutos * 60
+    with LOCK_DORMIR:
+        if DORMIR["tanda"]:
+            _terminar_dormir()
+        DORMIR["tanda"] = tanda
+        ESTADO["dormir"].update(avance=0, error=None, hasta=(datetime.now().astimezone() + timedelta(seconds=segundos))
+                                .isoformat(timespec="seconds"))
+    threading.Thread(target=_bajar_luces, args=(tanda, fotos, segundos), daemon=True).start()
+    anotar(f"dormir: bajo {len(fotos)} luces en {minutos} min")
+    return len(fotos)
+
+
+def _bajar_luces(tanda, fotos, segundos):
+    empezo, mandado = time.monotonic(), {}
+    fin = empezo + segundos
+    paso = min(10, segundos / 20)
+    while not tanda["parar"].wait(paso):
+        ahora = time.monotonic()
+        p = min(1, (ahora - empezo) / segundos)
+
+        def una(luz):
+            orden = {"encendida": False} if p >= 1 else {**fotos[luz.id], "brillo": max(1, round(fotos[luz.id]["brillo"] * (1 - p)))}
+            if mandado.get(luz.id) == orden:
+                return
+            if hasattr(luz, "consultar"):
+                luz.consultar()
+            e = luz.estado()
+            if e["online"] and not e["encendida"]:   # la apagaron por otro lado: no volver a prenderla
+                luz.al_prender = fotos[luz.id]
+                return soltar_dormir([luz.id])
+            luz.aplicar(orden, si=lambda: luz.id in tanda["ids"] and not tanda["parar"].is_set())
+            mandado[luz.id] = orden
+            if p >= 1 and luz.id in tanda["ids"]:
+                luz.al_prender = fotos[luz.id]
+        ids = list(tanda["ids"])
+        _, fallas = en_paralelo(una, [LUCES[i] for i in ids])
+        avisar_luces(ids)
+        with LOCK_DORMIR:
+            if DORMIR["tanda"] is not tanda:
+                return
+            ESTADO["dormir"].update(avance=round(p, 3), error=", ".join(fallas) or None)
+            if p >= 1 and (not fallas or ahora > fin + 60):   # si una no contesta, se insiste un minuto
+                _terminar_dormir()
+                anotar("dormir: listo" + (f" (no contestaron {', '.join(fallas)})" if fallas else ""))
+                return
+
+
+# ---- Escenas propias: "guardar así" ----
+# escenas.json: [{"id", "nombre", "luces": {id de luz: orden}}]. Cada luz se guarda con su color, su brillo o apagada.
+
+RUTA_ESCENAS = os.path.join(BASE, "escenas-demo.json" if DEMO else "escenas.json")
+LOCK_ESCENAS = threading.Lock()
+MAX_ESCENAS = 12
+
+
+def leer_escenas():
+    if not os.path.exists(RUTA_ESCENAS):
+        return []
+    with open(RUTA_ESCENAS, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def escena_propia(nombre):
+    return next((e for e in leer_escenas() if sin_tildes(e["nombre"]) == sin_tildes(nombre)), None)
+
+
+def guardar_escena(nombre, ids):
+    """Guarda cómo están ahora esas luces. Con un nombre que ya existe, la reemplaza."""
+    nombre = " ".join(str(nombre).split())[:16]
+    if not nombre:
+        raise ValueError("Poné un nombre")
+    if sin_tildes(nombre) in ESCENAS:
+        raise ValueError(f"«{nombre}» ya es una escena del panel")
+    fotos = fotos_de([i for i in ids if i in LUCES])
+    if not fotos:
+        raise ValueError("Ninguna de esas luces contesta")
+    with LOCK_ESCENAS:
+        lista = leer_escenas()
+        e = next((e for e in lista if sin_tildes(e["nombre"]) == sin_tildes(nombre)), None)
+        if e:
+            # la que ahora no contesta queda como estaba guardada, en vez de perderse
+            e.update(nombre=nombre, luces={**{i: f for i, f in e["luces"].items() if i in ids}, **fotos})
+        elif len(lista) >= MAX_ESCENAS:
+            raise ValueError(f"Hasta {MAX_ESCENAS} escenas: borrá alguna")
+        else:
+            lista.append({"id": uuid.uuid4().hex[:8], "nombre": nombre, "luces": fotos})
+        guardar_json(RUTA_ESCENAS, lista)
+        return lista
+
+
+def borrar_escena(ident):
+    with LOCK_ESCENAS:
+        lista = [e for e in leer_escenas() if e["id"] != ident]
+        guardar_json(RUTA_ESCENAS, lista)
+        return lista
+
+
+def aplicar_escena(escena):
+    """Devuelve las luces que no contestaron."""
+    luces = [LUCES[i] for i in escena["luces"] if i in LUCES]
+    ids = [l.id for l in luces]
+    parar_efectos(ids)
+    _, fallas = en_paralelo(lambda l: l.aplicar(dict(escena["luces"][l.id])), luces)
+    avisar_luces(ids)
+    return fallas
 
 
 def probar(modo, ids):
@@ -881,6 +1170,9 @@ def contexto_casa():
     for g in GRUPOS.values():   # pedirle "living" maneja todas las del grupo juntas
         lineas.append(f"Grupo «{g.nombre}»: " + ", ".join(l.nombre for l in g.luces()))
     try:
+        propias = [e["nombre"] for e in leer_escenas()]
+        if propias:
+            lineas.append("Escenas que guardó Nahuel (se piden igual que las otras): " + ", ".join(propias) + ".")
         v = VIAJE.obtener()
         if v.get("ok"):
             lineas.append(f"Para llegar al trabajo a las {datetime.fromisoformat(v['llegada']):%H:%M} tiene que salir a las "
@@ -910,6 +1202,9 @@ def luces_por_nombre(nombre):
 def ejecutar_accion(partes):
     """Ejecuta una acción pedida por el amigo. Solo se aceptan las de la lista; devuelve (ok, detalle)."""
     tipo = sin_tildes(partes[0]) if partes else ""
+    if tipo == "escena" and len(partes) >= 2 and (propia := escena_propia(partes[1])):
+        fallas = aplicar_escena(propia)
+        return (not fallas), ", ".join(fallas)
     if tipo == "escena" and len(partes) >= 2 and sin_tildes(partes[1]) in ESCENAS:
         cambios = ESCENAS[sin_tildes(partes[1])]
         luces = list(LUCES.values())
@@ -1507,6 +1802,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({sala: e["efecto"] for sala, e in CORRIENDO.items()})
         if self.path == "/api/salas":   # solo qué luces tiene cada grupo, sin preguntarle nada a las luces
             return self._json([{"id": i, "nombre": g.nombre, "luces": g.ids} for i, g in GRUPOS.items()])
+        if self.path == "/api/escenas":
+            return self._json(leer_escenas())
         if self.path == "/api/viaje":
             return self._json(VIAJE.obtener())
         if self.path == "/api/clima":
@@ -1669,6 +1966,26 @@ class Handler(BaseHTTPRequestHandler):
             modo = self.path.rsplit("/", 1)[1]
             threading.Thread(target=probar, args=(modo, leer_ajustes()[modo]["luces"]), daemon=True).start()
             return self._json({"ok": True})
+        if self.path == "/api/dormir":   # {"empezar": true} usa las luces y minutos de los ajustes; {"empezar": false} lo corta
+            if cuerpo.get("empezar"):
+                d = leer_ajustes()["dormir"]
+                if not empezar_dormir(d["luces"], d["minutos"]):
+                    return self._json({"error": "No hay ninguna de esas luces prendida"}, 400)
+            else:
+                cancelar_dormir()
+            return self._json({**leer_ajustes(), "estado": ESTADO})
+        if self.path == "/api/escenas":   # {"nombre", "luces": [ids]}: guarda cómo están ahora
+            try:
+                return self._json(guardar_escena(cuerpo.get("nombre", ""), cuerpo.get("luces") or []))
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+        if self.path == "/api/escenas/borrar":
+            return self._json(borrar_escena(cuerpo.get("id")))
+        if self.path == "/api/escenas/aplicar":
+            escena = next((e for e in leer_escenas() if e["id"] == cuerpo.get("id")), None)
+            if escena is None:
+                return self._json({"error": "escena desconocida"}, 404)
+            return self._json({"ok": True, "fallas": aplicar_escena(escena)})
         if self.path == "/api/efecto":   # {"sala": "living", "efecto": "fiesta"}; efecto vacío lo apaga
             sala = sin_tildes(str(cuerpo.get("sala", "")))
             if sala not in GRUPOS:
@@ -1688,6 +2005,8 @@ class Handler(BaseHTTPRequestHandler):
             parar_efectos(grupo.ids)
             try:
                 grupo.aplicar(cuerpo)
+            except SinConexion:
+                pass   # como con una luz sola: la botonera toma un error como que se cayó el panel
             except Exception as e:
                 return self._json({"error": str(e)}, 400)
             avisar_luces(grupo.ids)
@@ -1700,6 +2019,8 @@ class Handler(BaseHTTPRequestHandler):
         parar_efectos([luz.id])
         try:
             luz.aplicar(cuerpo)
+        except SinConexion:
+            pass   # el estado de abajo ya dice que está sin conexión
         except Exception as e:
             return self._json({"error": str(e)}, 400)
         avisar_luces([luz.id])
@@ -1735,6 +2056,9 @@ if __name__ == "__main__":
         servidor = Servidor(("0.0.0.0", PUERTO), Handler)
     except OSError:
         sys.exit(f"El puerto {PUERTO} ya está en uso: cerrá el otro servidor del panel antes de abrir este.")
+    if not DEMO:
+        for luz in LUCES.values():
+            threading.Thread(target=luz.vigilar, daemon=True).start()
     threading.Thread(target=bucle_automatico, daemon=True).start()
     print(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), f"Panel de luces en http://localhost:{PUERTO}" + (" (modo demo)" if DEMO else ""), flush=True)
     servidor.serve_forever()
